@@ -13,7 +13,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -25,13 +24,13 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from _eval_common import BLUE, GREEN, RESET, YELLOW, Counts, load_eval_set_or_exit, prf1  # noqa: E402
+
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.filters import (  # noqa: E402
     build_centroid,
     load_vectors,
 )
-
-GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
 
 
 def parse_sweep(spec: str) -> list[float]:
@@ -40,20 +39,18 @@ def parse_sweep(spec: str) -> list[float]:
     return [round(lo + i * step, 4) for i in range(n + 1)]
 
 
-def prf1(scores: dict[str, float], labels: dict[str, bool], tau: float) -> tuple[float, float, float, int, int, int]:
-    tp = fp = fn = 0
-    for pid, label in labels.items():
-        pred = scores[pid] >= tau
-        if pred and label:
-            tp += 1
-        elif pred and not label:
-            fp += 1
-        elif not pred and label:
-            fn += 1
-    precision = tp / (tp + fp) if (tp + fp) else 0.0
-    recall = tp / (tp + fn) if (tp + fn) else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
-    return precision, recall, f1, tp, fp, fn
+def outcome(pred: bool, label: bool) -> Counts:
+    return Counts(tp=int(pred and label), fp=int(pred and not label),
+                  fn=int(not pred and label), tn=int(not pred and not label))
+
+
+def confusion(scores: dict[str, float], labels: dict[str, bool], tau: float) -> dict[str, Counts]:
+    """Per-paper outcome at threshold tau (score >= tau predicts relevant)."""
+    return {pid: outcome(scores[pid] >= tau, label) for pid, label in labels.items()}
+
+
+def totals(per_paper: dict[str, Counts]) -> Counts:
+    return sum(per_paper.values(), Counts())
 
 
 def report(name: str, scores: dict[str, float], labels: dict[str, bool], floors: list[float]) -> None:
@@ -61,8 +58,9 @@ def report(name: str, scores: dict[str, float], labels: dict[str, bool], floors:
     print(f"{'tau':>7}  {'precision':>9}  {'recall':>7}  {'f1':>6}  {'tp':>4}  {'fp':>4}  {'fn':>4}")
     best = None
     for tau in floors:
-        p, r, f1, tp, fp, fn = prf1(scores, labels, tau)
-        print(f"{tau:>7.3f}  {p:>9.3f}  {r:>7.3f}  {f1:>6.3f}  {tp:>4}  {fp:>4}  {fn:>4}")
+        c = totals(confusion(scores, labels, tau))
+        p, r, f1 = prf1(c.tp, c.fp, c.fn)
+        print(f"{tau:>7.3f}  {p:>9.3f}  {r:>7.3f}  {f1:>6.3f}  {c.tp:>4}  {c.fp:>4}  {c.fn:>4}")
         if best is None or f1 > best[1]:
             best = (tau, f1)
     print(f"{GREEN}{name}:{RESET} best F1={best[1]:.3f} at tau={best[0]:.3f}")
@@ -77,13 +75,7 @@ def main() -> int:
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
-    if not eval_path.exists():
-        print(f"{YELLOW}eval:{RESET} {eval_path} not found -- run build_relevance_eval_set.py first.")
-        return 1
-    eval_set = json.loads(eval_path.read_text())
-    if not eval_set:
-        print(f"{YELLOW}eval:{RESET} {eval_path} is empty -- label some papers first.")
-        return 1
+    eval_set = load_eval_set_or_exit(eval_path, "build_relevance_eval_set.py")
 
     labels = {pid: entry["relevant"] for pid, entry in eval_set.items()}
     ids = list(labels.keys())

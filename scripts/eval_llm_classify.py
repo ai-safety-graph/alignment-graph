@@ -15,7 +15,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -27,18 +26,11 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from _eval_common import BLUE, GREEN, RESET, YELLOW, load_eval_set_or_exit, prf1  # noqa: E402
+
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.llm_classify import TokenUsage, classify_paper, estimate_cost  # noqa: E402
-
-GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
-
-
-def prf1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
-    precision = tp / (tp + fp) if (tp + fp) else 0.0
-    recall = tp / (tp + fn) if (tp + fn) else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
-    return precision, recall, f1
 
 
 def main() -> int:
@@ -50,13 +42,7 @@ def main() -> int:
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
-    if not eval_path.exists():
-        print(f"{YELLOW}eval:{RESET} {eval_path} not found -- run build_llm_eval_set.py first.")
-        return 1
-    eval_set = json.loads(eval_path.read_text())
-    if not eval_set:
-        print(f"{YELLOW}eval:{RESET} {eval_path} is empty -- label some papers first.")
-        return 1
+    eval_set = load_eval_set_or_exit(eval_path, "build_llm_eval_set.py")
 
     ids = list(eval_set.keys())
     if args.limit is not None:
