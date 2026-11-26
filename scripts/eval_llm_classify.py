@@ -11,9 +11,12 @@ since this script itself spends LLM API budget.
 Usage:
     python scripts/eval_llm_classify.py
     python scripts/eval_llm_classify.py --limit 10   # cheap smoke-test
+    python scripts/eval_llm_classify.py --bootstrap 0   # skip confidence intervals
 
 After the totals it lists the relevance false positives / negatives and,
 per paper, the reviewed taxonomy phrases the model missed or wrongly added.
+95% CIs are a percentile bootstrap over papers (for tags too: a paper's
+tag decisions are resampled together, not independently).
 """
 from __future__ import annotations
 
@@ -36,6 +39,9 @@ from _eval_common import (  # noqa: E402
     RESET,
     YELLOW,
     Counts,
+    bootstrap_ci,
+    fmt_ci_note,
+    fmt_metric,
     load_eval_set_or_exit,
     outcome,
     prf1,
@@ -104,6 +110,9 @@ def main() -> int:
     ap.add_argument("--eval-set", default="data/llm_eval_set.json")
     ap.add_argument("--model", default=config.LLM_MODEL)
     ap.add_argument("--limit", type=int, default=None, help="Score at most N eval-set papers")
+    ap.add_argument("--bootstrap", type=int, default=1000, metavar="N",
+                    help="Bootstrap resamples for 95%% CIs (0 = off)")
+    ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
@@ -160,10 +169,20 @@ def main() -> int:
     rel_p, rel_r, rel_f1 = prf1(rel.tp, rel.fp, rel.fn)
     tag_p, tag_r, tag_f1 = prf1(tag.tp, tag.fp, tag.fn)
 
-    print(f"{BLUE}relevance{RESET}  precision={rel_p:.3f} recall={rel_r:.3f} f1={rel_f1:.3f} "
-          f"(tp={rel.tp} fp={rel.fp} fn={rel.fn} tn={rel.tn})")
-    print(f"{BLUE}tags{RESET}       precision={tag_p:.3f} recall={tag_r:.3f} f1={tag_f1:.3f} "
-          f"(tp={tag.tp} fp={tag.fp} fn={tag.fn})")
+    boot = {"n": args.bootstrap, "seed": args.bootstrap_seed}
+    rel_ci = bootstrap_ci([r.relevance for r in results.values()], **boot)
+    # Resample whole papers: each paper's tag decisions move together.
+    # Papers with no reviewed tags (labeled not relevant) add zero counts.
+    tag_ci = bootstrap_ci([r.tags for r in results.values()], **boot)
+
+    print(f"{BLUE}relevance{RESET}  {fmt_metric('precision', rel_p, rel_ci)}  {fmt_metric('recall', rel_r, rel_ci)}  "
+          f"{fmt_metric('f1', rel_f1, rel_ci)}  (tp={rel.tp} fp={rel.fp} fn={rel.fn} tn={rel.tn})")
+    if rel_ci:
+        print(f"           {fmt_ci_note(rel_ci)}")
+    print(f"{BLUE}tags{RESET}       {fmt_metric('precision', tag_p, tag_ci)}  {fmt_metric('recall', tag_r, tag_ci)}  "
+          f"{fmt_metric('f1', tag_f1, tag_ci)}  (tp={tag.tp} fp={tag.fp} fn={tag.fn})")
+    if tag_ci:
+        print(f"           {fmt_ci_note(tag_ci)}")
     if errors:
         print(f"{YELLOW}eval:{RESET} {errors} paper(s) failed to classify (parse/retry errors).")
 

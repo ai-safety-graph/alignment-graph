@@ -10,6 +10,11 @@ Usage:
     python scripts/eval_filter.py --seeds seeds.txt
     python scripts/eval_filter.py --sweep=0.80:0.98:0.01
     python scripts/eval_filter.py --at 0.90   # also list errors at tau=0.90
+    python scripts/eval_filter.py --bootstrap 0   # skip confidence intervals
+
+Confidence intervals are a percentile bootstrap over the labeled papers.
+They show how much the numbers could move with a different sample of
+papers, but not the optimism of picking the best tau on that same sample.
 """
 from __future__ import annotations
 
@@ -31,6 +36,9 @@ from _eval_common import (  # noqa: E402
     RESET,
     YELLOW,
     Counts,
+    bootstrap_ci,
+    fmt_ci_note,
+    fmt_metric,
     load_eval_set_or_exit,
     outcome,
     prf1,
@@ -84,12 +92,16 @@ def misclassified(per_paper: dict[str, Counts], scores: dict[str, float], tau: f
 
 
 def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[str, bool],
-              titles: dict[str, str]) -> None:
+              titles: dict[str, str], *, n_boot: int, boot_seed: int) -> None:
     per_paper = confusion(scores, labels, tau)
     c = totals(per_paper)
     p, r, f1 = prf1(c.tp, c.fp, c.fn)
-    print(f"\n{BLUE}{heading} tau={tau:.3f}{RESET}  precision={p:.3f} recall={r:.3f} f1={f1:.3f} "
+    ci = bootstrap_ci(list(per_paper.values()), n=n_boot, seed=boot_seed)
+    print(f"\n{BLUE}{heading} tau={tau:.3f}{RESET}  {fmt_metric('precision', p, ci)}  "
+          f"{fmt_metric('recall', r, ci)}  {fmt_metric('f1', f1, ci)}  "
           f"(tp={c.tp} fp={c.fp} fn={c.fn} tn={c.tn})")
+    if ci:
+        print(f"  {fmt_ci_note(ci)}")
 
     fps, fns = misclassified(per_paper, scores, tau)
     width = max((len(pid) for pid in fps + fns), default=0)
@@ -111,6 +123,9 @@ def main() -> int:
     ap.add_argument("--sweep", default="0.80:0.98:0.01", help="lo:hi:step for the tau range")
     ap.add_argument("--at", type=float, default=None, metavar="TAU",
                     help="Also list misclassified papers at this tau (best-F1 tau is always listed)")
+    ap.add_argument("--bootstrap", type=int, default=1000, metavar="N",
+                    help="Bootstrap resamples for 95%% CIs (0 = off)")
+    ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
@@ -141,9 +156,12 @@ def main() -> int:
 
     floors = parse_sweep(args.sweep)
     best_tau = report("centroid (raw cosine)", scores, labels, floors)
-    report_at("best-F1", best_tau, scores, labels, titles)
+    boot = {"n_boot": args.bootstrap, "boot_seed": args.bootstrap_seed}
+    report_at("best-F1", best_tau, scores, labels, titles, **boot)
+    print(f"  {YELLOW}note:{RESET} best tau was picked on these same {len(ids)} papers, so its F1 is "
+          f"optimistic; the CI doesn't cover that selection.")
     if args.at is not None and round(args.at, 4) != best_tau:
-        report_at("--at", args.at, scores, labels, titles)
+        report_at("--at", args.at, scores, labels, titles, **boot)
 
     print(f"\n{YELLOW}eval:{RESET} pick based on whether you'd rather over- or under-keep "
           f"(precision vs recall), not F1 alone -- then re-check a few papers by eye before "
