@@ -9,6 +9,7 @@ Usage:
     python scripts/eval_filter.py
     python scripts/eval_filter.py --seeds seeds.txt
     python scripts/eval_filter.py --sweep=0.80:0.98:0.01
+    python scripts/eval_filter.py --at 0.90   # also list errors at tau=0.90
 """
 from __future__ import annotations
 
@@ -24,7 +25,17 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from _eval_common import BLUE, GREEN, RESET, YELLOW, Counts, load_eval_set_or_exit, prf1  # noqa: E402
+from _eval_common import (  # noqa: E402
+    BLUE,
+    GREEN,
+    RESET,
+    YELLOW,
+    Counts,
+    load_eval_set_or_exit,
+    outcome,
+    prf1,
+    truncate,
+)
 
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.filters import (  # noqa: E402
@@ -39,11 +50,6 @@ def parse_sweep(spec: str) -> list[float]:
     return [round(lo + i * step, 4) for i in range(n + 1)]
 
 
-def outcome(pred: bool, label: bool) -> Counts:
-    return Counts(tp=int(pred and label), fp=int(pred and not label),
-                  fn=int(not pred and label), tn=int(not pred and not label))
-
-
 def confusion(scores: dict[str, float], labels: dict[str, bool], tau: float) -> dict[str, Counts]:
     """Per-paper outcome at threshold tau (score >= tau predicts relevant)."""
     return {pid: outcome(scores[pid] >= tau, label) for pid, label in labels.items()}
@@ -53,7 +59,7 @@ def totals(per_paper: dict[str, Counts]) -> Counts:
     return sum(per_paper.values(), Counts())
 
 
-def report(name: str, scores: dict[str, float], labels: dict[str, bool], floors: list[float]) -> None:
+def report(name: str, scores: dict[str, float], labels: dict[str, bool], floors: list[float]) -> float:
     print(f"\n{BLUE}{name}{RESET}")
     print(f"{'tau':>7}  {'precision':>9}  {'recall':>7}  {'f1':>6}  {'tp':>4}  {'fp':>4}  {'fn':>4}")
     best = None
@@ -64,6 +70,37 @@ def report(name: str, scores: dict[str, float], labels: dict[str, bool], floors:
         if best is None or f1 > best[1]:
             best = (tau, f1)
     print(f"{GREEN}{name}:{RESET} best F1={best[1]:.3f} at tau={best[0]:.3f}")
+    return best[0]
+
+
+def misclassified(per_paper: dict[str, Counts], scores: dict[str, float], tau: float) -> tuple[list[str], list[str]]:
+    """(false positives, false negatives), each sorted by |score - tau|, nearest first."""
+    def by_margin(pids: list[str]) -> list[str]:
+        return sorted(pids, key=lambda pid: (abs(scores[pid] - tau), pid))
+
+    fps = by_margin([pid for pid, c in per_paper.items() if c.fp])
+    fns = by_margin([pid for pid, c in per_paper.items() if c.fn])
+    return fps, fns
+
+
+def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[str, bool],
+              titles: dict[str, str]) -> None:
+    per_paper = confusion(scores, labels, tau)
+    c = totals(per_paper)
+    p, r, f1 = prf1(c.tp, c.fp, c.fn)
+    print(f"\n{BLUE}{heading} tau={tau:.3f}{RESET}  precision={p:.3f} recall={r:.3f} f1={f1:.3f} "
+          f"(tp={c.tp} fp={c.fp} fn={c.fn} tn={c.tn})")
+
+    fps, fns = misclassified(per_paper, scores, tau)
+    width = max((len(pid) for pid in fps + fns), default=0)
+    for kind, pids, hint in (("false positives", fps, "kept, labeled not relevant"),
+                             ("false negatives", fns, "dropped, labeled relevant")):
+        print(f"  {YELLOW}{kind}{RESET} ({len(pids)}, {hint}; nearest tau first)")
+        if not pids:
+            print("    none")
+        for pid in pids:
+            score = scores[pid]
+            print(f"    {pid:<{width}}  {score:.4f} ({score - tau:+.4f})  {truncate(titles.get(pid), 70)}")
 
 
 def main() -> int:
@@ -72,12 +109,15 @@ def main() -> int:
     ap.add_argument("--eval-set", default="data/relevance_eval_set.json")
     ap.add_argument("--seeds", default="seeds.txt")
     ap.add_argument("--sweep", default="0.80:0.98:0.01", help="lo:hi:step for the tau range")
+    ap.add_argument("--at", type=float, default=None, metavar="TAU",
+                    help="Also list misclassified papers at this tau (best-F1 tau is always listed)")
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
     eval_set = load_eval_set_or_exit(eval_path, "build_relevance_eval_set.py")
 
     labels = {pid: entry["relevant"] for pid, entry in eval_set.items()}
+    titles = {pid: entry.get("title") or "" for pid, entry in eval_set.items()}
     ids = list(labels.keys())
     n_pos = sum(labels.values())
     print(f"{BLUE}eval:{RESET} {len(ids)} papers labeled ({n_pos} relevant, {len(ids) - n_pos} not)\n")
@@ -100,7 +140,10 @@ def main() -> int:
         conn.close()
 
     floors = parse_sweep(args.sweep)
-    report("centroid (raw cosine)", scores, labels, floors)
+    best_tau = report("centroid (raw cosine)", scores, labels, floors)
+    report_at("best-F1", best_tau, scores, labels, titles)
+    if args.at is not None and round(args.at, 4) != best_tau:
+        report_at("--at", args.at, scores, labels, titles)
 
     print(f"\n{YELLOW}eval:{RESET} pick based on whether you'd rather over- or under-keep "
           f"(precision vs recall), not F1 alone -- then re-check a few papers by eye before "

@@ -26,6 +26,12 @@ class Counts:
         return Counts(self.tp + other.tp, self.fp + other.fp, self.fn + other.fn, self.tn + other.tn)
 
 
+def outcome(pred: bool, label: bool) -> Counts:
+    """Counts for a single binary decision."""
+    return Counts(tp=int(pred and label), fp=int(pred and not label),
+                  fn=int(not pred and label), tn=int(not pred and not label))
+
+
 def prf1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     """Precision, recall, F1. An undefined ratio (0/0) is reported as 0.0."""
     precision = tp / (tp + fp) if (tp + fp) else 0.0

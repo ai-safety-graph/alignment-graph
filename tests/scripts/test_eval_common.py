@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
-from _eval_common import Counts, load_eval_set_or_exit, prf1, truncate  # noqa: E402
+from _eval_common import Counts, load_eval_set_or_exit, outcome, prf1, truncate  # noqa: E402
 
 
 class TestPrf1:
@@ -53,3 +53,16 @@ def test_load_eval_set_or_exit(tmp_path: Path):
     ok = tmp_path / "ok.json"
     ok.write_text('{"a": {"relevant": true}}')
     assert load_eval_set_or_exit(ok, "builder.py") == {"a": {"relevant": True}}
+
+
+@pytest.mark.parametrize(
+    ("pred", "label", "expected"),
+    [
+        (True, True, Counts(tp=1)),
+        (True, False, Counts(fp=1)),
+        (False, True, Counts(fn=1)),
+        (False, False, Counts(tn=1)),
+    ],
+)
+def test_outcome(pred: bool, label: bool, expected: Counts):
+    assert outcome(pred, label) == expected

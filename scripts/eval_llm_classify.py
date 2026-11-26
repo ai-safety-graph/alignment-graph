@@ -11,11 +11,15 @@ since this script itself spends LLM API budget.
 Usage:
     python scripts/eval_llm_classify.py
     python scripts/eval_llm_classify.py --limit 10   # cheap smoke-test
+
+After the totals it lists the relevance false positives / negatives and,
+per paper, the reviewed taxonomy phrases the model missed or wrongly added.
 """
 from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
@@ -26,11 +30,72 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from _eval_common import BLUE, GREEN, RESET, YELLOW, load_eval_set_or_exit, prf1  # noqa: E402
+from _eval_common import (  # noqa: E402
+    BLUE,
+    GREEN,
+    RESET,
+    YELLOW,
+    Counts,
+    load_eval_set_or_exit,
+    outcome,
+    prf1,
+    truncate,
+)
 
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.llm_classify import TokenUsage, classify_paper, estimate_cost  # noqa: E402
+
+
+@dataclass
+class PaperResult:
+    relevance: Counts
+    tags: Counts
+    missed: list[str] = field(default_factory=list)  # reviewed-correct phrases the model didn't predict
+    extra: list[str] = field(default_factory=list)   # predicted phrases the human marked wrong
+
+
+def score_paper(gold_relevant: bool, gold_tags: dict[str, bool],
+                pred_relevant: bool, pred_tags: set[str]) -> PaperResult:
+    """Score one paper. Tags are scored only over phrases the human reviewed;
+    an unreviewed predicted phrase counts for nothing either way."""
+    missed = [ph for ph, ok in gold_tags.items() if ok and ph not in pred_tags]
+    extra = [ph for ph, ok in gold_tags.items() if not ok and ph in pred_tags]
+    tp = sum(1 for ph, ok in gold_tags.items() if ok and ph in pred_tags)
+    return PaperResult(
+        relevance=outcome(pred_relevant, gold_relevant),
+        tags=Counts(tp=tp, fp=len(extra), fn=len(missed)),
+        missed=missed,
+        extra=extra,
+    )
+
+
+def print_listings(results: dict[str, PaperResult], titles: dict[str, str]) -> None:
+    width = max((len(pid) for pid in results), default=0)
+
+    def line(pid: str) -> str:
+        return f"    {pid:<{width}}  {truncate(titles.get(pid), 70)}"
+
+    for kind, attr, hint in (("relevance false positives", "fp", "model said relevant, label says not"),
+                             ("relevance false negatives", "fn", "model said not relevant, label says relevant")):
+        pids = [pid for pid, r in results.items() if getattr(r.relevance, attr)]
+        print(f"\n  {YELLOW}{kind}{RESET} ({len(pids)}, {hint})")
+        if not pids:
+            print("    none")
+        for pid in pids:
+            print(line(pid))
+
+    tag_errors = [pid for pid, r in results.items() if r.missed or r.extra]
+    print(f"\n  {YELLOW}tag errors{RESET} ({len(tag_errors)} paper(s); reviewed phrases only)")
+    if not tag_errors:
+        print("    none")
+    for pid in tag_errors:
+        r = results[pid]
+        print(line(pid))
+        if r.missed:
+            print(f"      {BLUE}missed:{RESET} {', '.join(r.missed)}")
+        if r.extra:
+            print(f"      {BLUE}extra:{RESET}  {', '.join(r.extra)}")
 
 
 def main() -> int:
@@ -67,8 +132,7 @@ def main() -> int:
 
     print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r}\n")
 
-    rel_tp = rel_fp = rel_fn = rel_tn = 0
-    tag_tp = tag_fp = tag_fn = 0
+    results: dict[str, PaperResult] = {}
     total_usage = TokenUsage()
     errors = 0
 
@@ -89,36 +153,21 @@ def main() -> int:
         total_usage.cached_tokens += usage.cached_tokens
         total_usage.completion_tokens += usage.completion_tokens
 
-        pred_relevant = classification.relevant
-        if pred_relevant and gold_relevant:
-            rel_tp += 1
-        elif pred_relevant and not gold_relevant:
-            rel_fp += 1
-        elif not pred_relevant and gold_relevant:
-            rel_fn += 1
-        else:
-            rel_tn += 1
+        results[pid] = score_paper(gold_relevant, gold_tags, classification.relevant, set(classification.tags))
 
-        predicted_tags = set(classification.tags)
-        for phrase, is_correct in gold_tags.items():
-            pred = phrase in predicted_tags
-            if pred and is_correct:
-                tag_tp += 1
-            elif pred and not is_correct:
-                tag_fp += 1
-            elif not pred and is_correct:
-                tag_fn += 1
-            # not pred and not correct: true negative, not scored
-
-    rel_p, rel_r, rel_f1 = prf1(rel_tp, rel_fp, rel_fn)
-    tag_p, tag_r, tag_f1 = prf1(tag_tp, tag_fp, tag_fn)
+    rel = sum((r.relevance for r in results.values()), Counts())
+    tag = sum((r.tags for r in results.values()), Counts())
+    rel_p, rel_r, rel_f1 = prf1(rel.tp, rel.fp, rel.fn)
+    tag_p, tag_r, tag_f1 = prf1(tag.tp, tag.fp, tag.fn)
 
     print(f"{BLUE}relevance{RESET}  precision={rel_p:.3f} recall={rel_r:.3f} f1={rel_f1:.3f} "
-          f"(tp={rel_tp} fp={rel_fp} fn={rel_fn} tn={rel_tn})")
+          f"(tp={rel.tp} fp={rel.fp} fn={rel.fn} tn={rel.tn})")
     print(f"{BLUE}tags{RESET}       precision={tag_p:.3f} recall={tag_r:.3f} f1={tag_f1:.3f} "
-          f"(tp={tag_tp} fp={tag_fp} fn={tag_fn})")
+          f"(tp={tag.tp} fp={tag.fp} fn={tag.fn})")
     if errors:
         print(f"{YELLOW}eval:{RESET} {errors} paper(s) failed to classify (parse/retry errors).")
+
+    print_listings(results, {pid: text_by_id[pid][0] for pid in results})
 
     cost = estimate_cost(args.model, total_usage)
     cost_str = f"${cost:.2f}" if cost is not None else "n/a"
