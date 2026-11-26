@@ -11,6 +11,7 @@ Usage:
     python scripts/eval_filter.py --sweep=0.80:0.98:0.01
     python scripts/eval_filter.py --at 0.90   # also list errors at tau=0.90
     python scripts/eval_filter.py --bootstrap 0   # skip confidence intervals
+    python scripts/eval_filter.py --no-log        # don't append to data/eval_runs.jsonl
 
 Confidence intervals are a percentile bootstrap over the labeled papers.
 They show how much the numbers could move with a different sample of
@@ -34,12 +35,17 @@ from _eval_common import (  # noqa: E402
     BLUE,
     GREEN,
     RESET,
+    RUN_LOG_PATH,
     YELLOW,
     Counts,
+    append_run_log,
     bootstrap_ci,
+    build_run_record,
+    file_fingerprint,
     fmt_ci_note,
     fmt_metric,
     load_eval_set_or_exit,
+    metrics_dict,
     outcome,
     prf1,
     truncate,
@@ -67,18 +73,22 @@ def totals(per_paper: dict[str, Counts]) -> Counts:
     return sum(per_paper.values(), Counts())
 
 
-def report(name: str, scores: dict[str, float], labels: dict[str, bool], floors: list[float]) -> float:
+def report(name: str, scores: dict[str, float], labels: dict[str, bool],
+           floors: list[float]) -> tuple[float, list[dict]]:
+    """Print the sweep table; return (best-F1 tau, sweep rows for the run log)."""
     print(f"\n{BLUE}{name}{RESET}")
     print(f"{'tau':>7}  {'precision':>9}  {'recall':>7}  {'f1':>6}  {'tp':>4}  {'fp':>4}  {'fn':>4}")
     best = None
+    rows = []
     for tau in floors:
         c = totals(confusion(scores, labels, tau))
         p, r, f1 = prf1(c.tp, c.fp, c.fn)
         print(f"{tau:>7.3f}  {p:>9.3f}  {r:>7.3f}  {f1:>6.3f}  {c.tp:>4}  {c.fp:>4}  {c.fn:>4}")
+        rows.append({"tau": tau, **metrics_dict(c)})
         if best is None or f1 > best[1]:
             best = (tau, f1)
     print(f"{GREEN}{name}:{RESET} best F1={best[1]:.3f} at tau={best[0]:.3f}")
-    return best[0]
+    return best[0], rows
 
 
 def misclassified(per_paper: dict[str, Counts], scores: dict[str, float], tau: float) -> tuple[list[str], list[str]]:
@@ -92,7 +102,8 @@ def misclassified(per_paper: dict[str, Counts], scores: dict[str, float], tau: f
 
 
 def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[str, bool],
-              titles: dict[str, str], *, n_boot: int, boot_seed: int) -> None:
+              titles: dict[str, str], *, n_boot: int, boot_seed: int) -> dict:
+    """Print metrics, CI and FP/FN listing at one tau; return them for the run log."""
     per_paper = confusion(scores, labels, tau)
     c = totals(per_paper)
     p, r, f1 = prf1(c.tp, c.fp, c.fn)
@@ -113,6 +124,7 @@ def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[s
         for pid in pids:
             score = scores[pid]
             print(f"    {pid:<{width}}  {score:.4f} ({score - tau:+.4f})  {truncate(titles.get(pid), 70)}")
+    return {"metrics": {"tau": tau, **metrics_dict(c)}, "ci": ci, "misclassified": {"fp": fps, "fn": fns}}
 
 
 def main() -> int:
@@ -126,6 +138,7 @@ def main() -> int:
     ap.add_argument("--bootstrap", type=int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
+    ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
@@ -155,18 +168,40 @@ def main() -> int:
         conn.close()
 
     floors = parse_sweep(args.sweep)
-    best_tau = report("centroid (raw cosine)", scores, labels, floors)
+    best_tau, sweep_rows = report("centroid (raw cosine)", scores, labels, floors)
     boot = {"n_boot": args.bootstrap, "boot_seed": args.bootstrap_seed}
-    report_at("best-F1", best_tau, scores, labels, titles, **boot)
+    at_tau: dict[str, dict] = {}  # tau formatted "0.900" -> metrics/ci/misclassified
+    at_tau[f"{best_tau:.3f}"] = report_at("best-F1", best_tau, scores, labels, titles, **boot)
     print(f"  {YELLOW}note:{RESET} best tau was picked on these same {len(ids)} papers, so its F1 is "
           f"optimistic; the CI doesn't cover that selection.")
     if args.at is not None and round(args.at, 4) != best_tau:
-        report_at("--at", args.at, scores, labels, titles, **boot)
+        at_tau[f"{args.at:.3f}"] = report_at("--at", args.at, scores, labels, titles, **boot)
 
     print(f"\n{YELLOW}eval:{RESET} pick based on whether you'd rather over- or under-keep "
           f"(precision vs recall), not F1 alone -- then re-check a few papers by eye before "
           f"changing the production tau. Stage 2 is meant to be loose: the LLM "
           f"classification stage makes the real relevance call, so favour recall.")
+
+    if not args.no_log:
+        lo, hi, step = (float(x) for x in args.sweep.split(":"))
+        record = build_run_record(
+            "eval_filter",
+            eval_set_path=eval_path,
+            n_papers=len(ids),
+            metrics={k: v["metrics"] for k, v in at_tau.items()},
+            ci={k: v["ci"] for k, v in at_tau.items()},
+            misclassified={k: v["misclassified"] for k, v in at_tau.items()},
+            extra={
+                "seeds": file_fingerprint(Path(args.seeds)),
+                "sweep": {"lo": lo, "hi": hi, "step": step, "rows": sweep_rows},
+                "best_tau": best_tau,
+                "at_tau": args.at,
+                "missing_embeddings": missing,
+                "bootstrap": {"n": args.bootstrap, "seed": args.bootstrap_seed},
+            },
+        )
+        path = append_run_log(record)
+        print(f"\n{GREEN}eval:{RESET} logged run to {path} (--no-log to skip)")
     return 0
 
 

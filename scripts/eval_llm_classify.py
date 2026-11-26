@@ -12,6 +12,7 @@ Usage:
     python scripts/eval_llm_classify.py
     python scripts/eval_llm_classify.py --limit 10   # cheap smoke-test
     python scripts/eval_llm_classify.py --bootstrap 0   # skip confidence intervals
+    python scripts/eval_llm_classify.py --no-log        # don't append to data/eval_runs.jsonl
 
 After the totals it lists the relevance false positives / negatives and,
 per paper, the reviewed taxonomy phrases the model missed or wrongly added.
@@ -37,12 +38,16 @@ from _eval_common import (  # noqa: E402
     BLUE,
     GREEN,
     RESET,
+    RUN_LOG_PATH,
     YELLOW,
     Counts,
+    append_run_log,
     bootstrap_ci,
+    build_run_record,
     fmt_ci_note,
     fmt_metric,
     load_eval_set_or_exit,
+    metrics_dict,
     outcome,
     prf1,
     truncate,
@@ -113,6 +118,7 @@ def main() -> int:
     ap.add_argument("--bootstrap", type=int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
+    ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
@@ -143,7 +149,7 @@ def main() -> int:
 
     results: dict[str, PaperResult] = {}
     total_usage = TokenUsage()
-    errors = 0
+    error_ids: list[str] = []
 
     for pid in ids:
         title, summary = text_by_id[pid]
@@ -154,7 +160,7 @@ def main() -> int:
         try:
             classification, usage = classify_paper(title, summary or "", model=args.model)
         except Exception as exc:
-            errors += 1
+            error_ids.append(pid)
             print(f"{YELLOW}eval:{RESET} error classifying {pid}: {exc}")
             continue
 
@@ -183,18 +189,47 @@ def main() -> int:
           f"{fmt_metric('f1', tag_f1, tag_ci)}  (tp={tag.tp} fp={tag.fp} fn={tag.fn})")
     if tag_ci:
         print(f"           {fmt_ci_note(tag_ci)}")
-    if errors:
-        print(f"{YELLOW}eval:{RESET} {errors} paper(s) failed to classify (parse/retry errors).")
+    if error_ids:
+        print(f"{YELLOW}eval:{RESET} {len(error_ids)} paper(s) failed to classify (parse/retry errors).")
 
     print_listings(results, {pid: text_by_id[pid][0] for pid in results})
 
     cost = estimate_cost(args.model, total_usage)
-    cost_str = f"${cost:.2f}" if cost is not None else "n/a"
+    cost_str = "n/a" if cost is None else (f"${cost:.2f}" if cost >= 0.01 else f"${cost:.4f}")
     print(
         f"\n{GREEN}eval:{RESET} tokens(prompt={total_usage.prompt_tokens} "
         f"cached={total_usage.cached_tokens} completion={total_usage.completion_tokens}) "
         f"est_cost={cost_str}"
     )
+
+    if not args.no_log:
+        record = build_run_record(
+            "eval_llm_classify",
+            eval_set_path=eval_path,
+            n_papers=len(results),
+            metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag)},
+            ci={"relevance": rel_ci, "tags": tag_ci},
+            misclassified={
+                "relevance": {
+                    "fp": [pid for pid, r in results.items() if r.relevance.fp],
+                    "fn": [pid for pid, r in results.items() if r.relevance.fn],
+                },
+                "tags": {pid: {"missed": r.missed, "extra": r.extra}
+                         for pid, r in results.items() if r.missed or r.extra},
+            },
+            extra={
+                "model": args.model,
+                "limit": args.limit,
+                "errors": {"count": len(error_ids), "aids": error_ids},
+                "missing_from_papers": missing,
+                "usage": {"prompt": total_usage.prompt_tokens, "cached": total_usage.cached_tokens,
+                          "completion": total_usage.completion_tokens},
+                "est_cost_usd": cost,
+                "bootstrap": {"n": args.bootstrap, "seed": args.bootstrap_seed},
+            },
+        )
+        path = append_run_log(record)
+        print(f"{GREEN}eval:{RESET} logged run to {path} (--no-log to skip)")
     return 0
 
 

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -8,10 +11,16 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 from _eval_common import (  # noqa: E402
+    RUN_LOG_SCHEMA,
     Counts,
+    append_run_log,
     bootstrap_ci,
+    build_run_record,
+    file_fingerprint,
     fmt_metric,
+    git_info,
     load_eval_set_or_exit,
+    metrics_dict,
     outcome,
     prf1,
     truncate,
@@ -136,3 +145,74 @@ def test_fmt_metric():
     assert fmt_metric("precision", 0.619, ci) == "precision=0.619 [0.41, 0.82]"
     assert fmt_metric("recall", 0.0, ci) == "recall=0.000 [n/a]"
     assert fmt_metric("f1", 0.5, None) == "f1=0.500"
+
+
+
+def test_file_fingerprint(tmp_path: Path):
+    f = tmp_path / "labels.json"
+    f.write_bytes(b'{"a": 1}')
+    fp = file_fingerprint(f)
+    assert fp == {"path": str(f), "sha256": hashlib.sha256(b'{"a": 1}').hexdigest(), "bytes": 8}
+
+
+def test_git_info_outside_repo(tmp_path: Path):
+    assert git_info(cwd=tmp_path) == {"sha": None, "dirty": None}
+
+
+def test_git_info_in_this_repo():
+    info = git_info(cwd=Path(__file__).parent)
+    if info["sha"] is None:
+        pytest.skip("not running inside a git checkout")
+    assert len(info["sha"]) == 40 and isinstance(info["dirty"], bool)
+
+
+def test_metrics_dict():
+    assert metrics_dict(Counts(tp=3, fp=1, fn=0, tn=2)) == {
+        "p": 0.75, "r": 1.0, "f1": pytest.approx(6 / 7), "tp": 3, "fp": 1, "fn": 0, "tn": 2,
+    }
+
+
+def _record(tmp_path: Path, **overrides) -> dict:
+    eval_set = tmp_path / "eval.json"
+    eval_set.write_text('{"x": {"relevant": true}}')
+    kwargs = dict(
+        eval_set_path=eval_set,
+        n_papers=1,
+        metrics={"relevance": metrics_dict(Counts(tp=1))},
+        ci={"relevance": bootstrap_ci([Counts(tp=1)], n=10)},
+        misclassified={"relevance": {"fp": [], "fn": []}},
+        extra={"model": "m", "limit": 3},
+        git={"sha": "abc", "dirty": False},
+        now=datetime(2026, 11, 26, 14, 2, 11, tzinfo=UTC),
+    )
+    kwargs.update(overrides)
+    return build_run_record("eval_llm_classify", **kwargs)
+
+
+class TestRunRecord:
+    def test_shape(self, tmp_path: Path):
+        rec = _record(tmp_path)
+        assert rec["schema"] == RUN_LOG_SCHEMA
+        assert rec["ts"] == "2026-11-26T14:02:11Z"
+        assert rec["script"] == "eval_llm_classify"
+        assert rec["git"] == {"sha": "abc", "dirty": False}
+        assert set(rec["eval_set"]) == {"path", "sha256", "bytes", "n_papers"}
+        assert rec["eval_set"]["n_papers"] == 1 and rec["eval_set"]["bytes"] > 0
+        assert {"metrics", "ci", "misclassified"} <= set(rec)
+        assert rec["model"] == "m" and rec["limit"] == 3
+
+    def test_json_round_trip(self, tmp_path: Path):
+        rec = _record(tmp_path)
+        assert json.loads(json.dumps(rec)) == rec
+
+    def test_extra_cannot_overwrite_core_fields(self, tmp_path: Path):
+        with pytest.raises(ValueError):
+            _record(tmp_path, extra={"metrics": {}})
+
+    def test_append_writes_one_line_per_run(self, tmp_path: Path):
+        log = tmp_path / "nested" / "eval_runs.jsonl"
+        append_run_log(_record(tmp_path), log)
+        append_run_log(_record(tmp_path, extra={"model": "other"}), log)
+        lines = log.read_text().splitlines()
+        assert len(lines) == 2
+        assert [json.loads(line)["model"] for line in lines] == ["m", "other"]

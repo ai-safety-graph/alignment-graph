@@ -5,12 +5,18 @@ without the pipeline's heavy dependencies.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
+import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+
+RUN_LOG_PATH = Path("data/eval_runs.jsonl")
+RUN_LOG_SCHEMA = 1
 
 GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
 
@@ -126,3 +132,77 @@ def load_eval_set_or_exit(path: Path, builder: str) -> dict:
 def truncate(s: str | None, n: int) -> str:
     s = " ".join((s or "").split())
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# --- run log -----------------------------------------------------------------
+
+
+def git_info(cwd: Path | None = None) -> dict:
+    """HEAD commit and whether tracked files have uncommitted changes.
+    Both are None outside a git repo or if git isn't installed."""
+    def run(*args: str) -> str | None:
+        try:
+            out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout if out.returncode == 0 else None
+
+    sha = run("rev-parse", "HEAD")
+    if sha is None:
+        return {"sha": None, "dirty": None}
+    status = run("status", "--porcelain", "--untracked-files=no")
+    return {"sha": sha.strip(), "dirty": bool(status.strip()) if status is not None else None}
+
+
+def file_fingerprint(path: Path) -> dict:
+    data = Path(path).read_bytes()
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
+def counts_dict(c: Counts) -> dict:
+    return asdict(c)
+
+
+def metrics_dict(c: Counts) -> dict:
+    """Counts plus point-estimate P/R/F1, as logged."""
+    p, r, f1 = prf1(c.tp, c.fp, c.fn)
+    return {"p": p, "r": r, "f1": f1, **counts_dict(c)}
+
+
+def build_run_record(
+    script: str,
+    *,
+    eval_set_path: Path,
+    n_papers: int,
+    metrics: dict,
+    ci: dict | None,
+    misclassified: dict,
+    extra: dict | None = None,
+    git: dict | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """One run-log entry. `git` and `now` are injectable for tests."""
+    record = {
+        "schema": RUN_LOG_SCHEMA,
+        "ts": (now or datetime.now(UTC)).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "script": script,
+        "git": git if git is not None else git_info(),
+        "eval_set": {**file_fingerprint(eval_set_path), "n_papers": n_papers},
+        "metrics": metrics,
+        "ci": ci,
+        "misclassified": misclassified,
+    }
+    for key, value in (extra or {}).items():
+        if key in record:
+            raise ValueError(f"extra key {key!r} would overwrite a core run-log field")
+        record[key] = value
+    return record
+
+
+def append_run_log(record: dict, path: Path = RUN_LOG_PATH) -> Path:
+    """Append `record` as one JSON line. Returns the path written."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
+    return path
