@@ -227,11 +227,11 @@ class TestRunRecord:
 class TestCollapsedCi:
     def test_flags_only_zero_width_metrics(self):
         ci = {"p": [0.4, 0.82], "r": [1.0, 1.0], "f1": [0.57, 0.9]}
-        assert collapsed_metrics(ci) == ["recall"]
+        assert collapsed_metrics(ci) == {"recall": 1.0}
 
     def test_skips_none_and_off(self):
-        assert collapsed_metrics({"p": None, "r": [0.2, 0.5], "f1": [0.3, 0.6]}) == []
-        assert collapsed_metrics(None) == []
+        assert collapsed_metrics({"p": None, "r": [0.2, 0.5], "f1": [0.3, 0.6]}) == {}
+        assert collapsed_metrics(None) == {}
         assert ci_note_lines(None) == []
 
     def test_note_lines_from_real_bootstrap(self):
@@ -239,7 +239,23 @@ class TestCollapsedCi:
         items = [Counts(tp=1)] * 13 + [Counts(fp=1)] * 8 + [Counts(tn=1)] * 9
         lines = ci_note_lines(bootstrap_ci(items, n=200, seed=0))
         assert len(lines) == 2
-        assert "recall CI has zero width" in lines[1]
+        assert "recall CI has zero width at 1.00 (no errors of that kind" in lines[1]
+
+    def test_collapse_at_zero_is_not_called_error_free(self):
+        # Every relevant paper missed: recall and f1 stuck at 0 -- all errors, no hits.
+        lines = ci_note_lines(bootstrap_ci([Counts(fn=1)] * 3 + [Counts(tn=1)] * 3, n=100, seed=0))
+        assert len(lines) == 2
+        assert "recall, f1 CIs have zero width at 0.00 (no correct hits" in lines[1]
+        assert "no errors" not in lines[1]
+
+    def test_mixed_collapse_values_get_separate_notes(self):
+        ci = {"p": [1.0, 1.0], "r": [0.0, 0.0], "f1": [0.5, 0.5], "n": 10, "seed": 0, "alpha": 0.05,
+              "n_undefined": {"p": 0, "r": 0, "f1": 0}}
+        notes = ci_note_lines(ci)[1:]
+        assert len(notes) == 3
+        assert "precision CI has zero width at 1.00 (no errors" in notes[0]
+        assert "recall CI has zero width at 0.00 (no correct hits" in notes[1]
+        assert "f1 CI has zero width at 0.50 (every resample gave the same value" in notes[2]
 
     def test_no_warning_when_intervals_have_width(self):
         assert len(ci_note_lines(bootstrap_ci(_mixed_items(), n=200, seed=0))) == 1

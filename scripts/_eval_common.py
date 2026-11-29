@@ -120,26 +120,37 @@ def fmt_ci_note(ci: dict | None) -> str:
 _METRIC_NAMES = {"p": "precision", "r": "recall", "f1": "f1"}
 
 
-def collapsed_metrics(ci: dict | None) -> list[str]:
-    """Metrics whose CI has zero width: every resample gave the same value
-    (typically no errors of that kind among the papers), so the bootstrap
-    has nothing to vary -- which is not the same as certainty."""
+def collapsed_metrics(ci: dict | None) -> dict[str, float]:
+    """Metrics whose CI has zero width, mapped to the value it collapsed to.
+    Every resample gave the same value, so the bootstrap has nothing to
+    vary -- which is not the same as certainty."""
     if ci is None:
-        return []
-    return [name for key, name in _METRIC_NAMES.items() if ci.get(key) and ci[key][0] == ci[key][1]]
+        return {}
+    return {name: ci[key][0] for key, name in _METRIC_NAMES.items() if ci.get(key) and ci[key][0] == ci[key][1]}
+
+
+def _collapse_reason(value: float) -> str:
+    if value == 1.0:
+        return "no errors of that kind in these papers"
+    if value == 0.0:
+        return "no correct hits in these papers"
+    return "every resample gave the same value"
 
 
 def ci_note_lines(ci: dict | None) -> list[str]:
-    """Lines to print under a metrics line: the CI description, then a
-    warning if any interval collapsed to a single point."""
+    """Lines to print under a metrics line: the CI description, then one
+    warning per value that intervals collapsed to (1.0, 0.0 or other)."""
     if ci is None:
         return []
     lines = [fmt_ci_note(ci)]
-    collapsed = collapsed_metrics(ci)
-    if collapsed:
-        noun, pron = ("CI has", "its") if len(collapsed) == 1 else ("CIs have", "their")
-        lines.append(f"{YELLOW}note:{RESET} {', '.join(collapsed)} {noun} zero width: no errors of that kind "
-                     f"in these papers, so the bootstrap can't show {pron} uncertainty (not the same as certain)")
+    by_value: dict[float, list[str]] = {}
+    for name, value in collapsed_metrics(ci).items():
+        by_value.setdefault(value, []).append(name)
+    for value, names in by_value.items():
+        noun, pron = ("CI has", "its") if len(names) == 1 else ("CIs have", "their")
+        lines.append(f"{YELLOW}note:{RESET} {', '.join(names)} {noun} zero width at {value:.2f} "
+                     f"({_collapse_reason(value)}), so the bootstrap can't show {pron} uncertainty "
+                     f"(not the same as certain)")
     return lines
 
 
