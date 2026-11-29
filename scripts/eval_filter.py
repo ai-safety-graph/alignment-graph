@@ -44,8 +44,10 @@ from _eval_common import (  # noqa: E402
     ci_note_lines,
     file_fingerprint,
     fmt_metric,
+    fmt_tau,
     load_eval_set_or_exit,
     metrics_dict,
+    non_negative_int,
     outcome,
     prf1,
     truncate,
@@ -83,11 +85,11 @@ def report(name: str, scores: dict[str, float], labels: dict[str, bool],
     for tau in floors:
         c = totals(confusion(scores, labels, tau))
         p, r, f1 = prf1(c.tp, c.fp, c.fn)
-        print(f"{tau:>7.3f}  {p:>9.3f}  {r:>7.3f}  {f1:>6.3f}  {c.tp:>4}  {c.fp:>4}  {c.fn:>4}")
+        print(f"{fmt_tau(tau):>7}  {p:>9.3f}  {r:>7.3f}  {f1:>6.3f}  {c.tp:>4}  {c.fp:>4}  {c.fn:>4}")
         rows.append({"tau": tau, **metrics_dict(c)})
         if best is None or f1 > best[1]:
             best = (tau, f1)
-    print(f"{GREEN}{name}:{RESET} best F1={best[1]:.3f} at tau={best[0]:.3f}")
+    print(f"{GREEN}{name}:{RESET} best F1={best[1]:.3f} at tau={fmt_tau(best[0])}")
     return best[0], rows
 
 
@@ -108,7 +110,7 @@ def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[s
     c = totals(per_paper)
     p, r, f1 = prf1(c.tp, c.fp, c.fn)
     ci = bootstrap_ci(list(per_paper.values()), n=n_boot, seed=boot_seed)
-    print(f"\n{BLUE}{heading} tau={tau:.3f}{RESET}  {fmt_metric('precision', p, ci)}  "
+    print(f"\n{BLUE}{heading} tau={fmt_tau(tau)}{RESET}  {fmt_metric('precision', p, ci)}  "
           f"{fmt_metric('recall', r, ci)}  {fmt_metric('f1', f1, ci)}  "
           f"(tp={c.tp} fp={c.fp} fn={c.fn} tn={c.tn})")
     for note in ci_note_lines(ci):
@@ -135,7 +137,7 @@ def main() -> int:
     ap.add_argument("--sweep", default="0.80:0.98:0.01", help="lo:hi:step for the tau range")
     ap.add_argument("--at", type=float, default=None, metavar="TAU",
                     help="Also list misclassified papers at this tau (best-F1 tau is always listed)")
-    ap.add_argument("--bootstrap", type=int, default=1000, metavar="N",
+    ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
@@ -170,12 +172,14 @@ def main() -> int:
     floors = parse_sweep(args.sweep)
     best_tau, sweep_rows = report("centroid (raw cosine)", scores, labels, floors)
     boot = {"n_boot": args.bootstrap, "boot_seed": args.bootstrap_seed}
-    at_tau: dict[str, dict] = {}  # tau formatted "0.900" -> metrics/ci/misclassified
-    at_tau[f"{best_tau:.3f}"] = report_at("best-F1", best_tau, scores, labels, titles, **boot)
+    if args.at is not None:
+        args.at = round(args.at, 4)  # the sweep's precision, so the logged tau is the one scored
+    at_tau: dict[str, dict] = {}  # fmt_tau(tau) -> metrics/ci/misclassified
+    at_tau[fmt_tau(best_tau)] = report_at("best-F1", best_tau, scores, labels, titles, **boot)
     print(f"  {YELLOW}note:{RESET} best tau was picked on these same {len(ids)} papers, so its F1 is "
           f"optimistic; the CI doesn't cover that selection.")
-    if args.at is not None and round(args.at, 4) != best_tau:
-        at_tau[f"{args.at:.3f}"] = report_at("--at", args.at, scores, labels, titles, **boot)
+    if args.at is not None and fmt_tau(args.at) not in at_tau:
+        at_tau[fmt_tau(args.at)] = report_at("--at", args.at, scores, labels, titles, **boot)
 
     print(f"\n{YELLOW}eval:{RESET} pick based on whether you'd rather over- or under-keep "
           f"(precision vs recall), not F1 alone -- then re-check a few papers by eye before "

@@ -48,6 +48,7 @@ from _eval_common import (  # noqa: E402
     fmt_metric,
     load_eval_set_or_exit,
     metrics_dict,
+    non_negative_int,
     outcome,
     prf1,
     truncate,
@@ -115,7 +116,7 @@ def main() -> int:
     ap.add_argument("--eval-set", default="data/llm_eval_set.json")
     ap.add_argument("--model", default=config.LLM_MODEL)
     ap.add_argument("--limit", type=int, default=None, help="Score at most N eval-set papers")
-    ap.add_argument("--bootstrap", type=int, default=1000, metavar="N",
+    ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import sys
@@ -20,9 +21,11 @@ from _eval_common import (  # noqa: E402
     collapsed_metrics,
     file_fingerprint,
     fmt_metric,
+    fmt_tau,
     git_info,
     load_eval_set_or_exit,
     metrics_dict,
+    non_negative_int,
     outcome,
     prf1,
     truncate,
@@ -240,3 +243,29 @@ class TestCollapsedCi:
 
     def test_no_warning_when_intervals_have_width(self):
         assert len(ci_note_lines(bootstrap_ci(_mixed_items(), n=200, seed=0))) == 1
+
+
+
+class TestFmtTau:
+    def test_three_decimals_when_exact(self):
+        assert fmt_tau(0.9) == "0.900"
+        assert fmt_tau(0.93) == "0.930"
+
+    def test_keeps_fourth_decimal(self):
+        assert fmt_tau(0.9004) == "0.9004"
+        assert fmt_tau(0.8805) == "0.8805"
+
+    def test_distinct_sweep_taus_get_distinct_keys(self):
+        # The run log keys results by fmt_tau; a fine sweep must not collide.
+        taus = [round(0.88 + i * 0.0005, 4) for i in range(41)]
+        assert len({fmt_tau(t) for t in taus}) == len(taus)
+
+    def test_float_noise_is_rounded_away(self):
+        assert fmt_tau(0.1 + 0.8) == "0.900"
+
+
+def test_non_negative_int():
+    assert non_negative_int("0") == 0
+    assert non_negative_int("200") == 200
+    with pytest.raises(argparse.ArgumentTypeError):
+        non_negative_int("-1")

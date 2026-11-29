@@ -5,6 +5,7 @@ without the pipeline's heavy dependencies.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -153,6 +154,22 @@ def load_eval_set_or_exit(path: Path, builder: str) -> dict:
         print(f"{YELLOW}eval:{RESET} {path} is empty -- label some papers first.")
         sys.exit(1)
     return eval_set
+
+
+def fmt_tau(tau: float) -> str:
+    """Threshold as text, at the sweep's 4-decimal precision but without a
+    trailing zero: 0.9 -> "0.900", 0.9004 -> "0.9004". Used both for
+    display and as the run-log key, so distinct taus never share a key."""
+    s = f"{round(tau, 4):.4f}"
+    return s[:-1] if s.endswith("0") else s
+
+
+def non_negative_int(value: str) -> int:
+    """argparse type for counts like --bootstrap, where 0 means off."""
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
+    return n
 
 
 def truncate(s: str | None, n: int) -> str:
