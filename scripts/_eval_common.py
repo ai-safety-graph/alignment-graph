@@ -1,0 +1,262 @@
+"""
+Shared helpers for the offline eval scripts (eval_filter.py,
+eval_llm_classify.py). Stdlib only, so it can be imported and unit-tested
+without the pipeline's heavy dependencies.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+RUN_LOG_PATH = Path("data/eval_runs.jsonl")
+RUN_LOG_SCHEMA = 1
+
+GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
+
+
+@dataclass(frozen=True)
+class Counts:
+    """Confusion-matrix counts for one item (paper) or a sum of items."""
+
+    tp: int = 0
+    fp: int = 0
+    fn: int = 0
+    tn: int = 0
+
+    def __add__(self, other: Counts) -> Counts:
+        return Counts(self.tp + other.tp, self.fp + other.fp, self.fn + other.fn, self.tn + other.tn)
+
+
+def outcome(pred: bool, label: bool) -> Counts:
+    """Counts for a single binary decision."""
+    return Counts(tp=int(pred and label), fp=int(pred and not label),
+                  fn=int(not pred and label), tn=int(not pred and not label))
+
+
+def prf1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
+    """Precision, recall, F1. An undefined ratio (0/0) is reported as 0.0."""
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    return precision, recall, f1
+
+
+def _ratios(c: Counts) -> dict[str, float | None]:
+    """Like prf1, but None where the metric is undefined (0/0). F1 is taken
+    as 2tp / (2tp + fp + fn), so it's defined (as 0) even when precision
+    isn't but there are missed positives -- the same value prf1 reports."""
+    p = c.tp / (c.tp + c.fp) if (c.tp + c.fp) else None
+    r = c.tp / (c.tp + c.fn) if (c.tp + c.fn) else None
+    denom = 2 * c.tp + c.fp + c.fn
+    f1 = 2 * c.tp / denom if denom else None
+    return {"p": p, "r": r, "f1": f1}
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """Linear-interpolated percentile (same as numpy's default), q in [0, 1]."""
+    pos = q * (len(sorted_vals) - 1)
+    lo, hi = math.floor(pos), math.ceil(pos)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def bootstrap_ci(per_item: list[Counts], n: int = 1000, seed: int = 0, alpha: float = 0.05) -> dict | None:
+    """Percentile-bootstrap CI for precision/recall/F1, resampling *items*
+    (papers) with replacement. Each item's Counts may cover several
+    decisions (e.g. all reviewed tags of one paper), so decisions from the
+    same paper stay together.
+
+    A resample in which a metric is undefined (e.g. no predicted positives
+    -> precision 0/0) is excluded for that metric only, and counted in
+    `n_undefined`; a metric undefined in every resample gets a None CI.
+    Returns None when n == 0 or there are no items.
+    """
+    if n <= 0 or not per_item:
+        return None
+    rng = random.Random(seed)
+    k = len(per_item)
+    samples: dict[str, list[float]] = {"p": [], "r": [], "f1": []}
+    for _ in range(n):
+        total = sum((per_item[rng.randrange(k)] for _ in range(k)), Counts())
+        for metric, value in _ratios(total).items():
+            if value is not None:
+                samples[metric].append(value)
+    out: dict = {"n": n, "seed": seed, "alpha": alpha, "n_undefined": {}}
+    for metric, vals in samples.items():
+        vals.sort()
+        out[metric] = [_percentile(vals, alpha / 2), _percentile(vals, 1 - alpha / 2)] if vals else None
+        out["n_undefined"][metric] = n - len(vals)
+    return out
+
+
+def fmt_metric(name: str, value: float, ci: dict | None) -> str:
+    """`precision=0.619 [0.42, 0.82]`, or without brackets if no CI."""
+    if ci is None:
+        return f"{name}={value:.3f}"
+    bounds = ci.get({"precision": "p", "recall": "r"}.get(name, name))
+    if bounds is None:
+        return f"{name}={value:.3f} [n/a]"
+    return f"{name}={value:.3f} [{bounds[0]:.2f}, {bounds[1]:.2f}]"
+
+
+def fmt_ci_note(ci: dict | None) -> str:
+    """Trailing note describing the CI, plus any excluded resamples."""
+    if ci is None:
+        return ""
+    undefined = {m: c for m, c in ci["n_undefined"].items() if c}
+    extra = ""
+    if undefined:
+        extra = "; undefined in " + ", ".join(f"{c} {m}" for m, c in undefined.items()) + " resamples (excluded)"
+    return f"{int((1 - ci['alpha']) * 100)}% CI, {ci['n']} paper-bootstrap resamples, seed={ci['seed']}{extra}"
+
+
+_METRIC_NAMES = {"p": "precision", "r": "recall", "f1": "f1"}
+
+
+def collapsed_metrics(ci: dict | None) -> dict[str, float]:
+    """Metrics whose CI has zero width, mapped to the value it collapsed to.
+    Every resample gave the same value, so the bootstrap has nothing to
+    vary -- which is not the same as certainty."""
+    if ci is None:
+        return {}
+    return {name: ci[key][0] for key, name in _METRIC_NAMES.items() if ci.get(key) and ci[key][0] == ci[key][1]}
+
+
+def _collapse_reason(value: float) -> str:
+    if value == 1.0:
+        return "no errors of that kind in these papers"
+    if value == 0.0:
+        return "no correct hits in these papers"
+    return "every resample gave the same value"
+
+
+def ci_note_lines(ci: dict | None) -> list[str]:
+    """Lines to print under a metrics line: the CI description, then one
+    warning per value that intervals collapsed to (1.0, 0.0 or other)."""
+    if ci is None:
+        return []
+    lines = [fmt_ci_note(ci)]
+    by_value: dict[float, list[str]] = {}
+    for name, value in collapsed_metrics(ci).items():
+        by_value.setdefault(value, []).append(name)
+    for value, names in by_value.items():
+        noun, pron = ("CI has", "its") if len(names) == 1 else ("CIs have", "their")
+        lines.append(f"{YELLOW}note:{RESET} {', '.join(names)} {noun} zero width at {value:.2f} "
+                     f"({_collapse_reason(value)}), so the bootstrap can't show {pron} uncertainty "
+                     f"(not the same as certain)")
+    return lines
+
+
+def load_eval_set_or_exit(path: Path, builder: str) -> dict:
+    """Load a label file, exiting with the scripts' usual message if it's
+    missing or empty. `builder` names the script that creates it."""
+    if not path.exists():
+        print(f"{YELLOW}eval:{RESET} {path} not found -- run {builder} first.")
+        sys.exit(1)
+    eval_set = json.loads(path.read_text())
+    if not eval_set:
+        print(f"{YELLOW}eval:{RESET} {path} is empty -- label some papers first.")
+        sys.exit(1)
+    return eval_set
+
+
+def fmt_tau(tau: float) -> str:
+    """Threshold as text, at the sweep's 4-decimal precision but without a
+    trailing zero: 0.9 -> "0.900", 0.9004 -> "0.9004". Used both for
+    display and as the run-log key, so distinct taus never share a key."""
+    s = f"{round(tau, 4):.4f}"
+    return s[:-1] if s.endswith("0") else s
+
+
+def non_negative_int(value: str) -> int:
+    """argparse type for counts like --bootstrap, where 0 means off."""
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
+    return n
+
+
+def truncate(s: str | None, n: int) -> str:
+    s = " ".join((s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# --- run log -----------------------------------------------------------------
+
+
+def git_info(cwd: Path | None = None) -> dict:
+    """HEAD commit and whether tracked files have uncommitted changes.
+    Both are None outside a git repo or if git isn't installed."""
+    def run(*args: str) -> str | None:
+        try:
+            out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout if out.returncode == 0 else None
+
+    sha = run("rev-parse", "HEAD")
+    if sha is None:
+        return {"sha": None, "dirty": None}
+    status = run("status", "--porcelain", "--untracked-files=no")
+    return {"sha": sha.strip(), "dirty": bool(status.strip()) if status is not None else None}
+
+
+def file_fingerprint(path: Path) -> dict:
+    data = Path(path).read_bytes()
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
+def counts_dict(c: Counts) -> dict:
+    return asdict(c)
+
+
+def metrics_dict(c: Counts) -> dict:
+    """Counts plus point-estimate P/R/F1, as logged."""
+    p, r, f1 = prf1(c.tp, c.fp, c.fn)
+    return {"p": p, "r": r, "f1": f1, **counts_dict(c)}
+
+
+def build_run_record(
+    script: str,
+    *,
+    eval_set_path: Path,
+    n_papers: int,
+    metrics: dict,
+    ci: dict | None,
+    misclassified: dict,
+    extra: dict | None = None,
+    git: dict | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """One run-log entry. `git` and `now` are injectable for tests."""
+    record = {
+        "schema": RUN_LOG_SCHEMA,
+        "ts": (now or datetime.now(UTC)).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "script": script,
+        "git": git if git is not None else git_info(),
+        "eval_set": {**file_fingerprint(eval_set_path), "n_papers": n_papers},
+        "metrics": metrics,
+        "ci": ci,
+        "misclassified": misclassified,
+    }
+    for key, value in (extra or {}).items():
+        if key in record:
+            raise ValueError(f"extra key {key!r} would overwrite a core run-log field")
+        record[key] = value
+    return record
+
+
+def append_run_log(record: dict, path: Path = RUN_LOG_PATH) -> Path:
+    """Append `record` as one JSON line. Returns the path written."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
+    return path

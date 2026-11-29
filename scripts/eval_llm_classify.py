@@ -11,12 +11,19 @@ since this script itself spends LLM API budget.
 Usage:
     python scripts/eval_llm_classify.py
     python scripts/eval_llm_classify.py --limit 10   # cheap smoke-test
+    python scripts/eval_llm_classify.py --bootstrap 0   # skip confidence intervals
+    python scripts/eval_llm_classify.py --no-log        # don't append to data/eval_runs.jsonl
+
+After the totals it lists the relevance false positives / negatives and,
+per paper, the reviewed taxonomy phrases the model missed or wrongly added.
+95% CIs are a percentile bootstrap over papers (for tags too: a paper's
+tag decisions are resampled together, not independently).
 """
 from __future__ import annotations
 
 import argparse
-import json
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
@@ -27,18 +34,80 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from _eval_common import (  # noqa: E402
+    BLUE,
+    GREEN,
+    RESET,
+    RUN_LOG_PATH,
+    YELLOW,
+    Counts,
+    append_run_log,
+    bootstrap_ci,
+    build_run_record,
+    ci_note_lines,
+    fmt_metric,
+    load_eval_set_or_exit,
+    metrics_dict,
+    non_negative_int,
+    outcome,
+    prf1,
+    truncate,
+)
+
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.llm_classify import TokenUsage, classify_paper, estimate_cost  # noqa: E402
 
-GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
+
+@dataclass
+class PaperResult:
+    relevance: Counts
+    tags: Counts
+    missed: list[str] = field(default_factory=list)  # reviewed-correct phrases the model didn't predict
+    extra: list[str] = field(default_factory=list)   # predicted phrases the human marked wrong
 
 
-def prf1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
-    precision = tp / (tp + fp) if (tp + fp) else 0.0
-    recall = tp / (tp + fn) if (tp + fn) else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
-    return precision, recall, f1
+def score_paper(gold_relevant: bool, gold_tags: dict[str, bool],
+                pred_relevant: bool, pred_tags: set[str]) -> PaperResult:
+    """Score one paper. Tags are scored only over phrases the human reviewed;
+    an unreviewed predicted phrase counts for nothing either way."""
+    missed = [ph for ph, ok in gold_tags.items() if ok and ph not in pred_tags]
+    extra = [ph for ph, ok in gold_tags.items() if not ok and ph in pred_tags]
+    tp = sum(1 for ph, ok in gold_tags.items() if ok and ph in pred_tags)
+    return PaperResult(
+        relevance=outcome(pred_relevant, gold_relevant),
+        tags=Counts(tp=tp, fp=len(extra), fn=len(missed)),
+        missed=missed,
+        extra=extra,
+    )
+
+
+def print_listings(results: dict[str, PaperResult], titles: dict[str, str]) -> None:
+    width = max((len(pid) for pid in results), default=0)
+
+    def line(pid: str) -> str:
+        return f"    {pid:<{width}}  {truncate(titles.get(pid), 70)}"
+
+    for kind, attr, hint in (("relevance false positives", "fp", "model said relevant, label says not"),
+                             ("relevance false negatives", "fn", "model said not relevant, label says relevant")):
+        pids = [pid for pid, r in results.items() if getattr(r.relevance, attr)]
+        print(f"\n  {YELLOW}{kind}{RESET} ({len(pids)}, {hint})")
+        if not pids:
+            print("    none")
+        for pid in pids:
+            print(line(pid))
+
+    tag_errors = [pid for pid, r in results.items() if r.missed or r.extra]
+    print(f"\n  {YELLOW}tag errors{RESET} ({len(tag_errors)} paper(s); reviewed phrases only)")
+    if not tag_errors:
+        print("    none")
+    for pid in tag_errors:
+        r = results[pid]
+        print(line(pid))
+        if r.missed:
+            print(f"      {BLUE}missed:{RESET} {', '.join(r.missed)}")
+        if r.extra:
+            print(f"      {BLUE}extra:{RESET}  {', '.join(r.extra)}")
 
 
 def main() -> int:
@@ -47,16 +116,14 @@ def main() -> int:
     ap.add_argument("--eval-set", default="data/llm_eval_set.json")
     ap.add_argument("--model", default=config.LLM_MODEL)
     ap.add_argument("--limit", type=int, default=None, help="Score at most N eval-set papers")
+    ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
+                    help="Bootstrap resamples for 95%% CIs (0 = off)")
+    ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
+    ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
 
     eval_path = Path(args.eval_set)
-    if not eval_path.exists():
-        print(f"{YELLOW}eval:{RESET} {eval_path} not found -- run build_llm_eval_set.py first.")
-        return 1
-    eval_set = json.loads(eval_path.read_text())
-    if not eval_set:
-        print(f"{YELLOW}eval:{RESET} {eval_path} is empty -- label some papers first.")
-        return 1
+    eval_set = load_eval_set_or_exit(eval_path, "build_llm_eval_set.py")
 
     ids = list(eval_set.keys())
     if args.limit is not None:
@@ -81,10 +148,9 @@ def main() -> int:
 
     print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r}\n")
 
-    rel_tp = rel_fp = rel_fn = rel_tn = 0
-    tag_tp = tag_fp = tag_fn = 0
+    results: dict[str, PaperResult] = {}
     total_usage = TokenUsage()
-    errors = 0
+    error_ids: list[str] = []
 
     for pid in ids:
         title, summary = text_by_id[pid]
@@ -95,7 +161,7 @@ def main() -> int:
         try:
             classification, usage = classify_paper(title, summary or "", model=args.model)
         except Exception as exc:
-            errors += 1
+            error_ids.append(pid)
             print(f"{YELLOW}eval:{RESET} error classifying {pid}: {exc}")
             continue
 
@@ -103,44 +169,68 @@ def main() -> int:
         total_usage.cached_tokens += usage.cached_tokens
         total_usage.completion_tokens += usage.completion_tokens
 
-        pred_relevant = classification.relevant
-        if pred_relevant and gold_relevant:
-            rel_tp += 1
-        elif pred_relevant and not gold_relevant:
-            rel_fp += 1
-        elif not pred_relevant and gold_relevant:
-            rel_fn += 1
-        else:
-            rel_tn += 1
+        results[pid] = score_paper(gold_relevant, gold_tags, classification.relevant, set(classification.tags))
 
-        predicted_tags = set(classification.tags)
-        for phrase, is_correct in gold_tags.items():
-            pred = phrase in predicted_tags
-            if pred and is_correct:
-                tag_tp += 1
-            elif pred and not is_correct:
-                tag_fp += 1
-            elif not pred and is_correct:
-                tag_fn += 1
-            # not pred and not correct: true negative, not scored
+    rel = sum((r.relevance for r in results.values()), Counts())
+    tag = sum((r.tags for r in results.values()), Counts())
+    rel_p, rel_r, rel_f1 = prf1(rel.tp, rel.fp, rel.fn)
+    tag_p, tag_r, tag_f1 = prf1(tag.tp, tag.fp, tag.fn)
 
-    rel_p, rel_r, rel_f1 = prf1(rel_tp, rel_fp, rel_fn)
-    tag_p, tag_r, tag_f1 = prf1(tag_tp, tag_fp, tag_fn)
+    boot = {"n": args.bootstrap, "seed": args.bootstrap_seed}
+    rel_ci = bootstrap_ci([r.relevance for r in results.values()], **boot)
+    # Resample whole papers: each paper's tag decisions move together.
+    # Papers with no reviewed tags (labeled not relevant) add zero counts.
+    tag_ci = bootstrap_ci([r.tags for r in results.values()], **boot)
 
-    print(f"{BLUE}relevance{RESET}  precision={rel_p:.3f} recall={rel_r:.3f} f1={rel_f1:.3f} "
-          f"(tp={rel_tp} fp={rel_fp} fn={rel_fn} tn={rel_tn})")
-    print(f"{BLUE}tags{RESET}       precision={tag_p:.3f} recall={tag_r:.3f} f1={tag_f1:.3f} "
-          f"(tp={tag_tp} fp={tag_fp} fn={tag_fn})")
-    if errors:
-        print(f"{YELLOW}eval:{RESET} {errors} paper(s) failed to classify (parse/retry errors).")
+    print(f"{BLUE}relevance{RESET}  {fmt_metric('precision', rel_p, rel_ci)}  {fmt_metric('recall', rel_r, rel_ci)}  "
+          f"{fmt_metric('f1', rel_f1, rel_ci)}  (tp={rel.tp} fp={rel.fp} fn={rel.fn} tn={rel.tn})")
+    for note in ci_note_lines(rel_ci):
+        print(f"           {note}")
+    print(f"{BLUE}tags{RESET}       {fmt_metric('precision', tag_p, tag_ci)}  {fmt_metric('recall', tag_r, tag_ci)}  "
+          f"{fmt_metric('f1', tag_f1, tag_ci)}  (tp={tag.tp} fp={tag.fp} fn={tag.fn})")
+    for note in ci_note_lines(tag_ci):
+        print(f"           {note}")
+    if error_ids:
+        print(f"{YELLOW}eval:{RESET} {len(error_ids)} paper(s) failed to classify (parse/retry errors).")
+
+    print_listings(results, {pid: text_by_id[pid][0] for pid in results})
 
     cost = estimate_cost(args.model, total_usage)
-    cost_str = f"${cost:.2f}" if cost is not None else "n/a"
+    cost_str = "n/a" if cost is None else (f"${cost:.2f}" if cost >= 0.01 else f"${cost:.4f}")
     print(
         f"\n{GREEN}eval:{RESET} tokens(prompt={total_usage.prompt_tokens} "
         f"cached={total_usage.cached_tokens} completion={total_usage.completion_tokens}) "
         f"est_cost={cost_str}"
     )
+
+    if not args.no_log:
+        record = build_run_record(
+            "eval_llm_classify",
+            eval_set_path=eval_path,
+            n_papers=len(results),
+            metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag)},
+            ci={"relevance": rel_ci, "tags": tag_ci},
+            misclassified={
+                "relevance": {
+                    "fp": [pid for pid, r in results.items() if r.relevance.fp],
+                    "fn": [pid for pid, r in results.items() if r.relevance.fn],
+                },
+                "tags": {pid: {"missed": r.missed, "extra": r.extra}
+                         for pid, r in results.items() if r.missed or r.extra},
+            },
+            extra={
+                "model": args.model,
+                "limit": args.limit,
+                "errors": {"count": len(error_ids), "aids": error_ids},
+                "missing_from_papers": missing,
+                "usage": {"prompt": total_usage.prompt_tokens, "cached": total_usage.cached_tokens,
+                          "completion": total_usage.completion_tokens},
+                "est_cost_usd": cost,
+                "bootstrap": {"n": args.bootstrap, "seed": args.bootstrap_seed},
+            },
+        )
+        path = append_run_log(record)
+        print(f"{GREEN}eval:{RESET} logged run to {path} (--no-log to skip)")
     return 0
 
 
