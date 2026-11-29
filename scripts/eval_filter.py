@@ -41,8 +41,8 @@ from _eval_common import (  # noqa: E402
     append_run_log,
     bootstrap_ci,
     build_run_record,
+    ci_note_lines,
     file_fingerprint,
-    fmt_ci_note,
     fmt_metric,
     load_eval_set_or_exit,
     metrics_dict,
@@ -111,8 +111,8 @@ def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[s
     print(f"\n{BLUE}{heading} tau={tau:.3f}{RESET}  {fmt_metric('precision', p, ci)}  "
           f"{fmt_metric('recall', r, ci)}  {fmt_metric('f1', f1, ci)}  "
           f"(tp={c.tp} fp={c.fp} fn={c.fn} tn={c.tn})")
-    if ci:
-        print(f"  {fmt_ci_note(ci)}")
+    for note in ci_note_lines(ci):
+        print(f"  {note}")
 
     fps, fns = misclassified(per_paper, scores, tau)
     width = max((len(pid) for pid in fps + fns), default=0)

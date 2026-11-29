@@ -16,6 +16,8 @@ from _eval_common import (  # noqa: E402
     append_run_log,
     bootstrap_ci,
     build_run_record,
+    ci_note_lines,
+    collapsed_metrics,
     file_fingerprint,
     fmt_metric,
     git_info,
@@ -216,3 +218,25 @@ class TestRunRecord:
         lines = log.read_text().splitlines()
         assert len(lines) == 2
         assert [json.loads(line)["model"] for line in lines] == ["m", "other"]
+
+
+
+class TestCollapsedCi:
+    def test_flags_only_zero_width_metrics(self):
+        ci = {"p": [0.4, 0.82], "r": [1.0, 1.0], "f1": [0.57, 0.9]}
+        assert collapsed_metrics(ci) == ["recall"]
+
+    def test_skips_none_and_off(self):
+        assert collapsed_metrics({"p": None, "r": [0.2, 0.5], "f1": [0.3, 0.6]}) == []
+        assert collapsed_metrics(None) == []
+        assert ci_note_lines(None) == []
+
+    def test_note_lines_from_real_bootstrap(self):
+        # 13/13 recall, as in the filter eval's best tau: recall can't vary.
+        items = [Counts(tp=1)] * 13 + [Counts(fp=1)] * 8 + [Counts(tn=1)] * 9
+        lines = ci_note_lines(bootstrap_ci(items, n=200, seed=0))
+        assert len(lines) == 2
+        assert "recall CI has zero width" in lines[1]
+
+    def test_no_warning_when_intervals_have_width(self):
+        assert len(ci_note_lines(bootstrap_ci(_mixed_items(), n=200, seed=0))) == 1

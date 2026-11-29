@@ -44,7 +44,7 @@ from _eval_common import (  # noqa: E402
     append_run_log,
     bootstrap_ci,
     build_run_record,
-    fmt_ci_note,
+    ci_note_lines,
     fmt_metric,
     load_eval_set_or_exit,
     metrics_dict,
@@ -183,12 +183,12 @@ def main() -> int:
 
     print(f"{BLUE}relevance{RESET}  {fmt_metric('precision', rel_p, rel_ci)}  {fmt_metric('recall', rel_r, rel_ci)}  "
           f"{fmt_metric('f1', rel_f1, rel_ci)}  (tp={rel.tp} fp={rel.fp} fn={rel.fn} tn={rel.tn})")
-    if rel_ci:
-        print(f"           {fmt_ci_note(rel_ci)}")
+    for note in ci_note_lines(rel_ci):
+        print(f"           {note}")
     print(f"{BLUE}tags{RESET}       {fmt_metric('precision', tag_p, tag_ci)}  {fmt_metric('recall', tag_r, tag_ci)}  "
           f"{fmt_metric('f1', tag_f1, tag_ci)}  (tp={tag.tp} fp={tag.fp} fn={tag.fn})")
-    if tag_ci:
-        print(f"           {fmt_ci_note(tag_ci)}")
+    for note in ci_note_lines(tag_ci):
+        print(f"           {note}")
     if error_ids:
         print(f"{YELLOW}eval:{RESET} {len(error_ids)} paper(s) failed to classify (parse/retry errors).")
 

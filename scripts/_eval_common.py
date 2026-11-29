@@ -116,6 +116,32 @@ def fmt_ci_note(ci: dict | None) -> str:
     return f"{int((1 - ci['alpha']) * 100)}% CI, {ci['n']} paper-bootstrap resamples, seed={ci['seed']}{extra}"
 
 
+_METRIC_NAMES = {"p": "precision", "r": "recall", "f1": "f1"}
+
+
+def collapsed_metrics(ci: dict | None) -> list[str]:
+    """Metrics whose CI has zero width: every resample gave the same value
+    (typically no errors of that kind among the papers), so the bootstrap
+    has nothing to vary -- which is not the same as certainty."""
+    if ci is None:
+        return []
+    return [name for key, name in _METRIC_NAMES.items() if ci.get(key) and ci[key][0] == ci[key][1]]
+
+
+def ci_note_lines(ci: dict | None) -> list[str]:
+    """Lines to print under a metrics line: the CI description, then a
+    warning if any interval collapsed to a single point."""
+    if ci is None:
+        return []
+    lines = [fmt_ci_note(ci)]
+    collapsed = collapsed_metrics(ci)
+    if collapsed:
+        noun, pron = ("CI has", "its") if len(collapsed) == 1 else ("CIs have", "their")
+        lines.append(f"{YELLOW}note:{RESET} {', '.join(collapsed)} {noun} zero width: no errors of that kind "
+                     f"in these papers, so the bootstrap can't show {pron} uncertainty (not the same as certain)")
+    return lines
+
+
 def load_eval_set_or_exit(path: Path, builder: str) -> dict:
     """Load a label file, exiting with the scripts' usual message if it's
     missing or empty. `builder` names the script that creates it."""
