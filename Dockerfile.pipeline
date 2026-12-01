@@ -1,14 +1,15 @@
-# Same digest-pinned base as Dockerfile (Dependabot bumps both); keep them
-# identical.
-ARG PYTHON_IMAGE=python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+# Same digest-pinned base as Dockerfile, written on each literal FROM line so
+# Dependabot can bump it (see Dockerfile's comment); keep them identical.
 
 # --- build stage: resolve deps from uv.lock into /app/.venv ------------------
-FROM ${PYTHON_IMAGE} AS build
+FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS build
 
 COPY --from=ghcr.io/astral-sh/uv:0.8.14 /uv /bin/uv
 
+# Same uv settings as Dockerfile (no RUN cache mounts: Railway's builder
+# requires a service-specific id on them).
 ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
     UV_PYTHON_DOWNLOADS=0
 
 WORKDIR /app
@@ -24,16 +25,14 @@ WORKDIR /app
 # --frozen installs exactly what uv.lock pins; deps first, project second, so
 # code-only changes reuse the (large) deps layer.
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-install-project --extra pipeline --extra llm
+RUN uv sync --frozen --no-install-project --extra pipeline --extra llm
 
 COPY README.md ./
 COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra pipeline --extra llm
+RUN uv sync --frozen --no-editable --extra pipeline --extra llm
 
 # --- runtime stage -----------------------------------------------------------
-FROM ${PYTHON_IMAGE}
+FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # Non-root. run-all writes local state under ./data (AIS_DATA_DIR) and
 # downloads models into ~/.cache/huggingface, so both must be owned by `app`.
