@@ -220,7 +220,7 @@ Returns: `{ total: int, earliest: "YYYY-MM-DD" | null, latest: "YYYY-MM-DD" | nu
 
 ### `GET /health`
 
-Health check, exempt from rate limiting. Runs `SELECT 1` through the API's own pool (`borrow_conn(timeout=HEALTH_DB_TIMEOUT)`, 2s to get a connection, shorter than the normal `API_DB_POOL_TIMEOUT`), so a pass means requests can reach the database.
+Health check, exempt from rate limiting. Runs `SELECT 1` through the API's own pool (`borrow_conn(timeout=HEALTH_DB_TIMEOUT)`: waits at most 2s for a free pool slot, shorter than the normal `API_DB_POOL_TIMEOUT`), so a pass means requests can reach the database. Connecting and the query itself have no client-side timeout; a host that silently drops packets shows up as the caller's own timeout rather than a 503.
 
 Returns `{ status: "ok" | "error", db: "ok" | "error", semantic_search: bool, release: str | null }` — 200 when the database answers, 503 otherwise (the error is logged, never returned). `release` is `RAILWAY_GIT_COMMIT_SHA` (set by Railway; null locally). Railway's deploy healthcheck and the external uptime monitor key on the status code. The UI's `useCapabilities` reads `semantic_search` from here and treats a failed request as "off".
 

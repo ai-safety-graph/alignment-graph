@@ -87,8 +87,11 @@ ENABLE_SEMANTIC_SEARCH = os.getenv("ENABLE_SEMANTIC_SEARCH", "false").strip().lo
 RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
 
 # Seconds /health waits for a free pooled connection before reporting the
-# database as down. Shorter than API_DB_POOL_TIMEOUT so a health probe answers
-# well inside an uptime monitor's or Railway healthcheck's own timeout.
+# database as down (shorter than API_DB_POOL_TIMEOUT, so a saturated pool
+# doesn't stall the probe). It bounds only that wait: opening a connection
+# and running SELECT 1 have no client-side timeout, so a DB host that drops
+# packets makes the probe hang until the caller (uptime monitor, Railway
+# healthcheck) times out -- which they still report as down.
 HEALTH_DB_TIMEOUT = 2.0
 
 # Anonymous search analytics (api/search_log.py). On by default; set to
