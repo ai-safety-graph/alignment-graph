@@ -13,4 +13,3 @@ migrations/
 specter2_ids.txt
 .env
 .env.*
-uv.lock
