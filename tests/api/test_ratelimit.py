@@ -66,6 +66,16 @@ def limited_client(monkeypatch: pytest.MonkeyPatch):
         yield _StubConn()
 
     api_main.app.dependency_overrides[get_conn] = _stub_conn
+    # /health borrows from the pool directly (no lifespan here, so no pool).
+    from contextlib import contextmanager
+
+    from aisafety_pipeline.api import deps
+
+    @contextmanager
+    def _stub_borrow(timeout=None):
+        yield _StubConn()
+
+    monkeypatch.setattr(deps, "borrow_conn", _stub_borrow)
     try:
         yield TestClient(api_main.app)
     finally:

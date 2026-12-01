@@ -220,7 +220,9 @@ Returns: `{ total: int, earliest: "YYYY-MM-DD" | null, latest: "YYYY-MM-DD" | nu
 
 ### `GET /health`
 
-Liveness check, exempt from rate limiting. Returns `{ status: "ok", semantic_search: bool }` — the UI's `useCapabilities` reads `semantic_search` to decide whether to offer semantic search.
+Health check, exempt from rate limiting. Runs `SELECT 1` through the API's own pool (`borrow_conn(timeout=HEALTH_DB_TIMEOUT)`: waits at most 2s for a free pool slot, shorter than the normal `API_DB_POOL_TIMEOUT`), so a pass means requests can reach the database. Connecting and the query itself have no client-side timeout; a host that silently drops packets shows up as the caller's own timeout rather than a 503.
+
+Returns `{ status: "ok" | "error", db: "ok" | "error", semantic_search: bool, release: str | null }` — 200 when the database answers, 503 otherwise (the error is logged, never returned). `release` is `RAILWAY_GIT_COMMIT_SHA` (set by Railway; null locally). Railway's deploy healthcheck and the external uptime monitor key on the status code. The UI's `useCapabilities` reads `semantic_search` from here and treats a failed request as "off".
 
 ---
 
@@ -236,7 +238,7 @@ DATABASE_URL=postgresql://... aisafety-pipeline serve --host 0.0.0.0 --port 8000
 
 The `serve` command is registered in `utils.py` and delegates to `uvicorn.run("aisafety_pipeline.api.main:app", ...)`; `--host`/`--port` default to `API_HOST`/`API_PORT`. The deployed Railway service doesn't use `serve`: the root `Dockerfile` runs `uvicorn aisafety_pipeline.api.main:app` directly on Railway's `$PORT`, and installs only the base dependencies (no pipeline extras), so `ENABLE_SEMANTIC_SEARCH` must stay off there.
 
-Other env vars read by the API: `CORS_ORIGINS`, `API_DB_POOL_MAX`/`MIN`/`TIMEOUT`, `RATE_LIMIT_*`, `ENABLE_SEMANTIC_SEARCH`, `SEARCH_LOG_ENABLED` (see `config.py` and `src/aisafety_pipeline/ARCHITECTURE.md`). Booleans are true only for `1`/`true`/`yes`.
+Other env vars read by the API: `CORS_ORIGINS`, `API_DB_POOL_MAX`/`MIN`/`TIMEOUT`, `RATE_LIMIT_*`, `ENABLE_SEMANTIC_SEARCH`, `SEARCH_LOG_ENABLED`, `RAILWAY_GIT_COMMIT_SHA` (see `config.py` and `src/aisafety_pipeline/ARCHITECTURE.md`). Booleans are true only for `1`/`true`/`yes`.
 
 API docs: `http://localhost:8000/docs`
 

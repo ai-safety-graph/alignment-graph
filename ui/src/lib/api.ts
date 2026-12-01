@@ -188,7 +188,12 @@ export async function fetchRelated(
   return results.map(withTags)
 }
 
-export type HealthResponse = { status: string; semantic_search: boolean }
+export type HealthResponse = {
+  status: string
+  db: string
+  semantic_search: boolean
+  release: string | null
+}
 
 export async function fetchHealth(): Promise<HealthResponse> {
   return apiFetch<HealthResponse>('/health')

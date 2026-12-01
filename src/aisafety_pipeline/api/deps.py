@@ -67,9 +67,10 @@ class _BoundedPool:
         self._slots = threading.BoundedSemaphore(maxconn)
         self._timeout = timeout
 
-    def getconn(self):
-        if not self._slots.acquire(timeout=self._timeout):
-            raise PoolTimeout(f"no database connection free within {self._timeout}s")
+    def getconn(self, timeout: float | None = None):
+        wait = self._timeout if timeout is None else timeout
+        if not self._slots.acquire(timeout=wait):
+            raise PoolTimeout(f"no database connection free within {wait}s")
         try:
             return self._inner.getconn()
         except BaseException:
@@ -107,8 +108,11 @@ def close_pool() -> None:
 
 
 @contextmanager
-def borrow_conn():
+def borrow_conn(timeout: float | None = None):
     """Borrow a PgConnection from the pool for the duration of a `with` block.
+
+    Waits up to `timeout` seconds for a free connection (default
+    API_DB_POOL_TIMEOUT), then raises PoolTimeout.
 
     Pooled connections are in autocommit mode: every statement commits on its
     own, with no BEGIN/ROLLBACK round trips. A caller that needs several
@@ -121,7 +125,7 @@ def borrow_conn():
     """
     if _pool is None:
         raise RuntimeError("Connection pool not initialized — call init_pool() at startup.")
-    raw = _pool.getconn()
+    raw = _pool.getconn(timeout)
     try:
         conn = PgConnection.from_raw(raw)
         try:
