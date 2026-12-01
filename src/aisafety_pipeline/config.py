@@ -81,6 +81,16 @@ ENABLE_SEMANTIC_SEARCH = os.getenv("ENABLE_SEMANTIC_SEARCH", "false").strip().lo
     "yes",
 )
 
+# Release identifier reported by /health (and later attached to error
+# reports). Railway sets RAILWAY_GIT_COMMIT_SHA automatically on deploys from
+# GitHub; it's unset locally and in CI, where the release is None.
+RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
+
+# Seconds /health waits for a free pooled connection before reporting the
+# database as down. Shorter than API_DB_POOL_TIMEOUT so a health probe answers
+# well inside an uptime monitor's or Railway healthcheck's own timeout.
+HEALTH_DB_TIMEOUT = 2.0
+
 # Anonymous search analytics (api/search_log.py). On by default; set to
 # false to stop writing search_log rows.
 SEARCH_LOG_ENABLED = os.getenv("SEARCH_LOG_ENABLED", "true").strip().lower() in ("1", "true", "yes")

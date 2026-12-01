@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -9,10 +10,14 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
+from .. import config
 from ..config import API_CORS_ORIGINS, ENABLE_SEMANTIC_SEARCH
+from . import deps
 from .deps import PoolTimeout, close_pool, init_pool
 from .ratelimit import limiter
 from .routes import authors, graph, meta, papers, search, tags
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -67,7 +72,30 @@ app.include_router(meta.router)
 app.include_router(authors.router)
 
 
+def _db_ok() -> bool:
+    """One `SELECT 1` through the API's own pool, so a pass means requests
+    can actually reach the database (pool, DSN, pooler, network)."""
+    try:
+        with deps.borrow_conn(timeout=config.HEALTH_DB_TIMEOUT) as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        logger.exception("health check: database unreachable")
+        return False
+
+
 @app.get("/health")
 @limiter.exempt
 def health():
-    return {"status": "ok", "semantic_search": ENABLE_SEMANTIC_SEARCH}
+    # Railway's deploy healthcheck and the uptime monitor key on the status
+    # code, so a database failure is a 503. The UI reads semantic_search from
+    # here too and already treats a failed request as "off". Error details go
+    # to the log, never the response.
+    db_ok = _db_ok()
+    body = {
+        "status": "ok" if db_ok else "error",
+        "db": "ok" if db_ok else "error",
+        "semantic_search": ENABLE_SEMANTIC_SEARCH,
+        "release": config.RELEASE,
+    }
+    return JSONResponse(body, status_code=200 if db_ok else 503)
