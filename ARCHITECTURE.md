@@ -168,9 +168,9 @@ Requires the `DATABASE_URL` env var to be set to a valid PostgreSQL DSN — `db.
 | Pipeline cron         | Railway          | `Dockerfile.pipeline` — runs `aisafety-pipeline run-all` (CPU torch); schedule and `RAILWAY_DOCKERFILE_PATH` set in the Railway dashboard |
 | Frontend              | Netlify          | `netlify.toml` (base `ui/`); `VITE_API_URL` set to the API URL via Netlify's env vars |
 
-Both images install exactly what `uv.lock` pins (`uv sync --frozen`), on a digest-pinned `python:3.12-slim` base (bumped by Dependabot), and run as the non-root user `app` (uid 10001).
+The API image installs exactly what `uv.lock` pins (`uv sync --frozen`), on a digest-pinned `python:3.12-slim` base (bumped by Dependabot), and runs as the non-root user `app` (uid 10001).
 
-CI (`.github/workflows/ci.yml`) runs ruff, `uv lock --check`, pytest against a pgvector service container, a Docker build + smoke test of the images, and the UI lint/test/build.
+CI (`.github/workflows/ci.yml`) runs ruff, `uv lock --check`, pytest against a pgvector service container, a Docker build + smoke test of the image, and the UI lint/test/build.
 
 ---
 
