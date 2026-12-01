@@ -1,0 +1,8 @@
+# Bumps the digest-pinned python base image in Dockerfile and
+# Dockerfile.pipeline. Python deps are pinned by uv.lock and updated by hand.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
