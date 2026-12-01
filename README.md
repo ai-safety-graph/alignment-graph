@@ -37,9 +37,15 @@ uv pip install -e ".[pipeline]"
 # ...plus LLM classification (needs OPENAI_API_KEY):
 uv pip install -e ".[pipeline,llm]"
 
-# Install PyTorch (choose your platform / CUDA build) -- only needed for the pipeline extra
-uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+# Or install exactly the versions in uv.lock (what CI and the Docker images use):
+uv sync --extra pipeline --extra llm
 ```
+
+The `pipeline` extra includes PyTorch. On Linux it resolves to the CPU-only
+wheel from PyTorch's index (see `[tool.uv.sources]` in `pyproject.toml`). For
+a CUDA build on a GPU machine, replace it afterwards with
+`uv pip install --reinstall "torch==2.14.0" --index-url https://download.pytorch.org/whl/<cuda tag>`
+(a later `uv sync` puts the locked CPU build back).
 
 ---
 

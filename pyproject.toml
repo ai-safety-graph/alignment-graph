@@ -34,8 +34,11 @@ pipeline = [
   "transformers==4.51.3",
   "adapters==1.2.0",
   "sentence-transformers==3.3.1",
-  # runtime deps you likely also need:
-  # "torch",           # install the correct wheel for your platform/CUDA separately
+  # Pinned explicitly (sentence-transformers would pull it anyway) so the
+  # [tool.uv.sources] entry below applies: on Linux it resolves to the
+  # CPU-only wheel from the PyTorch index, keeping the CUDA/nvidia packages
+  # (several GB) out of the pipeline image and the lockfile's Linux install.
+  "torch==2.14.0",
 ]
 llm = [
   # OpenAI client for the post-stage-2 llm-classify command.
@@ -50,6 +53,18 @@ test = [
   # venue-enrich's error handling tests build real requests exceptions
   "requests==2.32.4",
 ]
+
+# PyTorch's CPU-only wheels. `explicit` restricts this index to the packages
+# that name it in [tool.uv.sources], so nothing else resolves from it.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+# Linux (Docker, CI) gets torch==2.14.0+cpu; macOS keeps PyPI's build, which
+# is already CPU/MPS-only.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [project.scripts]
 aisafety-pipeline = "aisafety_pipeline.utils:cli_entry"

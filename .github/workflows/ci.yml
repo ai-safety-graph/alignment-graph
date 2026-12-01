@@ -63,6 +63,22 @@ jobs:
         run: |
           test "$(docker run --rm ais-api:ci id -u)" = 10001
           docker run --rm ais-api:ci python -c "import aisafety_pipeline.api.main"
+      - name: Build pipeline image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.pipeline
+          tags: ais-pipeline:ci
+          load: true
+          cache-from: type=gha,scope=pipeline
+          cache-to: type=gha,mode=max,scope=pipeline
+      # torch must be the CPU-only build from uv.lock: a CUDA build would mean
+      # the lock's PyTorch index routing broke (and adds GBs to the image).
+      - name: Smoke-test pipeline image
+        run: |
+          test "$(docker run --rm ais-pipeline:ci id -u)" = 10001
+          docker run --rm ais-pipeline:ci python -c "import torch, aisafety_pipeline.embeddings, aisafety_pipeline.compute_layout, openai; assert torch.__version__.endswith('+cpu'), torch.__version__"
+          docker run --rm ais-pipeline:ci aisafety-pipeline run-all --help
 
   ui:
     name: UI (lint, typecheck, build)
