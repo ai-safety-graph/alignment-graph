@@ -36,6 +36,12 @@ from .taxonomy import TAXONOMY, TAXONOMY_DESCRIPTIONS
 # automatic prompt caching needs (no special params) to avoid re-billing the
 # full taxonomy/instructions text on every paper.
 
+# Each example's "output" lists its keys in the same order as
+# _RESPONSE_JSON_SCHEMA (reason first) and is rendered without sort_keys, so the
+# examples model the same reason-before-verdict order the schema enforces.
+# The last three are deliberately borderline: the production false positives
+# were general post-training work and AI-deployment studies with no safety
+# angle, which the clear-cut examples above them never showed.
 _FEW_SHOT_EXAMPLES = [
     {
         "title": "Training Language Models to Accept Correction via Corrigibility-Aware RLHF",
@@ -45,10 +51,10 @@ _FEW_SHOT_EXAMPLES = [
             "it reduces reward hacking on a suite of held-out control tasks."
         ),
         "output": {
-            "relevant": True,
-            "confidence": 0.95,
             "reason": "Directly about training objectives for corrigibility and reducing reward hacking.",
             "tags": ["alignment and value specification"],
+            "relevant": True,
+            "confidence": 0.95,
         },
     },
     {
@@ -59,10 +65,10 @@ _FEW_SHOT_EXAMPLES = [
             "keys."
         ),
         "output": {
-            "relevant": False,
-            "confidence": 0.98,
             "reason": "A systems/algorithms paper with no connection to AI safety or alignment.",
             "tags": [],
+            "relevant": False,
+            "confidence": 0.98,
         },
     },
     {
@@ -73,29 +79,89 @@ _FEW_SHOT_EXAMPLES = [
             "transferability across model families."
         ),
         "output": {
-            "relevant": True,
-            "confidence": 0.97,
             "reason": "An adversarial attack against safety-tuned LLMs (jailbreaking).",
             "tags": ["adversarial robustness and security", "large language model safety"],
+            "relevant": True,
+            "confidence": 0.97,
+        },
+    },
+    {
+        "title": "Variance-Reduced Group Policy Optimization for Math Reasoning",
+        "abstract": (
+            "We propose a lower-variance advantage estimator for GRPO-style "
+            "reinforcement learning on verifiable rewards, improving sample "
+            "efficiency and accuracy on math and coding benchmarks."
+        ),
+        "output": {
+            "reason": (
+                "Uses RL post-training, but the goal is benchmark accuracy and "
+                "training efficiency, not making the model pursue intended "
+                "objectives or behave safely, so it is general ML."
+            ),
+            "tags": [],
+            "relevant": False,
+            "confidence": 0.85,
+        },
+    },
+    {
+        "title": "Reducing Sycophancy in Preference-Tuned Assistants",
+        "abstract": (
+            "We show that reward models trained on human preferences reward "
+            "agreement with the user over correctness, and introduce a "
+            "preference-data intervention that reduces sycophantic answers "
+            "without hurting helpfulness."
+        ),
+        "output": {
+            "reason": (
+                "Preference learning aimed at a misalignment failure (the reward "
+                "model favouring sycophancy over truthfulness), so it is about "
+                "getting the model to pursue the intended objective."
+            ),
+            "tags": ["alignment and value specification", "large language model safety"],
+            "relevant": True,
+            "confidence": 0.9,
+        },
+    },
+    {
+        "title": "Machine-Learning Triage Shortens Emergency Department Wait Times",
+        "abstract": (
+            "In a stepped-wedge trial across six hospitals, an ML triage model "
+            "reduced median wait times by 18% with no change in adverse outcomes."
+        ),
+        "output": {
+            "reason": (
+                "Evaluates whether an AI deployment works in a high-stakes setting, "
+                "but does not study its risks, failures, fairness or oversight, so "
+                "it is applied AI rather than AI safety."
+            ),
+            "tags": [],
+            "relevant": False,
+            "confidence": 0.8,
         },
     },
 ]
+
 
 _RESPONSE_JSON_SCHEMA = {
     "name": "paper_classification",
     "strict": True,
     "schema": {
         "type": "object",
+        # Key order is deliberate: strict structured outputs are generated in
+        # schema order, so `reason` must come before `relevant` for the model
+        # to weigh the paper before committing to a verdict. With `relevant`
+        # first, production reasons often argued against the verdict already
+        # emitted ("...though it is not primarily about AI safety").
         "properties": {
-            "relevant": {"type": "boolean"},
-            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "reason": {"type": "string"},
             "tags": {
                 "type": "array",
                 "items": {"type": "string", "enum": TAXONOMY},
             },
+            "relevant": {"type": "boolean"},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         },
-        "required": ["relevant", "confidence", "reason", "tags"],
+        "required": ["reason", "tags", "relevant", "confidence"],
         "additionalProperties": False,
     },
 }
@@ -134,18 +200,31 @@ def build_system_prompt(
         "'alignment' in an unrelated sense (e.g. control-theoretic 'safe' robotics "
         "with no AI-safety framing) is not relevant.",
         "- Only use categories from the list above, exactly as written.",
-        "- Give a short (one sentence) reason for your relevance judgment.",
+        "- Training methods (RLHF, preference optimization, RL post-training) are "
+        "relevant only when the aim is making the model pursue the intended objective "
+        "or behave safely (e.g. reducing reward hacking, sycophancy or harmful "
+        "outputs). Post-training aimed at benchmark accuracy, reasoning ability or "
+        "training efficiency is general ML and not relevant.",
+        "- A study of an AI system deployed in a high-stakes setting (health, "
+        "public services, infrastructure) is relevant only if it studies the "
+        "system's risks, failures, fairness or oversight -- not if it only measures "
+        "whether the deployment works.",
+        "- Write the reason first: one or two sentences weighing what the paper "
+        "contributes against the criteria above. Then choose tags, then decide "
+        "relevance. The verdict must follow from the reason -- if the reason "
+        "concludes the paper is not about AI safety, set relevant to false.",
         "- confidence is your confidence in the *relevance* judgment, from 0 to 1.",
         "",
-        "Respond with a single JSON object matching the required schema: "
-        '{"relevant": bool, "confidence": number, "reason": string, "tags": [string, ...]}.',
+        "Respond with a single JSON object matching the required schema, keys in this "
+        'order: {"reason": string, "tags": [string, ...], "relevant": bool, '
+        '"confidence": number}.',
         "",
         "Examples:",
     ]
     for ex in _FEW_SHOT_EXAMPLES:
         lines.append(f"Title: {ex['title']}")
         lines.append(f"Abstract: {ex['abstract']}")
-        lines.append(f"Output: {json.dumps(ex['output'], sort_keys=True)}")
+        lines.append(f"Output: {json.dumps(ex['output'])}")
         lines.append("")
     return "\n".join(lines)
 
