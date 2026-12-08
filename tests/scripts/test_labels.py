@@ -12,7 +12,10 @@ from _labels import (  # noqa: E402
     ANNOTATIONS_PATH,
     LEGACY_LABELLER_ID,
     LabelStoreError,
+    add_to_set,
     append_annotations,
+    gold_fields,
+    human_labelled,
     index_annotations,
     load_annotations,
     load_set,
@@ -220,3 +223,28 @@ class TestCommittedStore:
     def test_legacy_sets_have_the_migrated_counts(self):
         assert len(load_set("llm-v1")["aids"]) == 50
         assert len(load_set("relevance-v1")["aids"]) == 30
+
+
+class TestBuilderHelpers:
+    def test_add_to_set_creates_then_appends_once(self, tmp_path):
+        path = tmp_path / "h-v1.json"
+        add_to_set(str(path), A, "Title A", description="d", sampling_frame="f", stratum="s1")
+        add_to_set(str(path), B, "Title B", description="ignored", sampling_frame="ignored")
+        add_to_set(str(path), A, "Title A again", description="d", sampling_frame="f")
+        s = load_set(str(path))
+        assert s["name"] == "h-v1" and s["description"] == "d"
+        assert s["aids"] == [A, B]
+        assert s["titles"] == {A: "Title A", B: "Title B"}
+        assert s["strata"] == {A: "s1"}
+
+    def test_human_labelled_is_per_labeller_and_task(self):
+        anns = [human(True, who="alice"), human(True, aid=B, who="bob"), llm(True, aid=B),
+                human({"x": True}, "tags", aid=B, who="alice")]
+        assert human_labelled(anns, "alice", "relevant") == {A}
+        assert human_labelled(anns, "alice", "tags") == {B}
+
+
+def test_gold_fields_rejects_mixed_policies():
+    anns = [llm(True)]
+    with pytest.raises(LabelStoreError, match="policies"):
+        gold_fields([resolve_set([A], anns, "relevant"), resolve_set([A], anns, "tags", "llm-only")])

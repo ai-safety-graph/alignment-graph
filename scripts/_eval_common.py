@@ -16,8 +16,13 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from _labels import DEFAULT_POLICY, POLICIES, REPO_ROOT, LabelStoreError, load_set, set_path
+
 RUN_LOG_PATH = Path("data/eval_runs.jsonl")
-RUN_LOG_SCHEMA = 1
+# 2: eval sets and gold labels come from the evals/ label store (_labels.py);
+# adds gold_policy, label_sources, gold_sha, prompt_sha and per-paper
+# predictions, and eval_set fingerprints the set file instead of a label file.
+RUN_LOG_SCHEMA = 2
 
 GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
 
@@ -154,17 +159,29 @@ def ci_note_lines(ci: dict | None) -> list[str]:
     return lines
 
 
-def load_eval_set_or_exit(path: Path, builder: str) -> dict:
-    """Load a label file, exiting with the scripts' usual message if it's
-    missing or empty. `builder` names the script that creates it."""
-    if not path.exists():
-        print(f"{YELLOW}eval:{RESET} {path} not found -- run {builder} first.")
+def add_gold_args(ap: argparse.ArgumentParser, default_set: str) -> None:
+    """--set, --gold-policy and --rubric-sha, shared by the eval scripts."""
+    ap.add_argument("--set", default=default_set,
+                    help=f"Eval set name under evals/sets/, or a path to a set file (default: {default_set})")
+    ap.add_argument("--gold-policy", choices=POLICIES, default=DEFAULT_POLICY,
+                    help="Which labels count as gold; see evals/README.md (default: %(default)s)")
+    ap.add_argument("--rubric-sha", default=None,
+                    help="Count only LLM labels made under this rubric version (excludes legacy labels)")
+
+
+def load_set_or_exit(name_or_path: str) -> tuple[dict, Path]:
+    """Load an eval set from evals/sets (see _labels.py), exiting with a
+    message if it's missing, malformed or empty. Returns (set, its path)."""
+    path = set_path(name_or_path)
+    try:
+        eval_set = load_set(name_or_path)
+    except (LabelStoreError, json.JSONDecodeError) as exc:
+        print(f"{YELLOW}eval:{RESET} {exc}")
         sys.exit(1)
-    eval_set = json.loads(path.read_text())
-    if not eval_set:
-        print(f"{YELLOW}eval:{RESET} {path} is empty -- label some papers first.")
+    if not eval_set["aids"]:
+        print(f"{YELLOW}eval:{RESET} {path} lists no papers.")
         sys.exit(1)
-    return eval_set
+    return eval_set, path
 
 
 def fmt_tau(tau: float) -> str:
@@ -223,11 +240,24 @@ def metrics_dict(c: Counts) -> dict:
     return {"p": p, "r": r, "f1": f1, **counts_dict(c)}
 
 
+def _repo_relative(path: Path) -> str:
+    """The path relative to the repo root if it's inside it, so run-log
+    records compare across checkouts; otherwise as given."""
+    try:
+        return str(Path(path).resolve().relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
 def build_run_record(
     script: str,
     *,
     eval_set_path: Path,
+    eval_set_name: str,
     n_papers: int,
+    gold: dict,
+    prompt_sha: str | None,
+    predictions: dict,
     metrics: dict,
     ci: dict | None,
     misclassified: dict,
@@ -235,13 +265,24 @@ def build_run_record(
     git: dict | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """One run-log entry. `git` and `now` are injectable for tests."""
+    """One run-log entry. `gold` is _labels.gold_fields(...): the gold
+    policy, label-source counts and gold fingerprint per task. `prompt_sha`
+    is the classifier prompt version scored (None where no prompt is
+    involved). `predictions` holds each scored paper's prediction, for
+    paired comparisons between runs. `git` and `now` are injectable for tests."""
+    missing = {"gold_policy", "gold_rubric_sha", "label_sources", "gold_sha"} - set(gold)
+    if missing:
+        raise ValueError(f"gold is missing {sorted(missing)}")
     record = {
         "schema": RUN_LOG_SCHEMA,
         "ts": (now or datetime.now(UTC)).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "script": script,
         "git": git if git is not None else git_info(),
-        "eval_set": {**file_fingerprint(eval_set_path), "n_papers": n_papers},
+        "eval_set": {"name": eval_set_name, **file_fingerprint(eval_set_path),
+                     "path": _repo_relative(eval_set_path), "n_papers": n_papers},
+        **gold,
+        "prompt_sha": prompt_sha,
+        "predictions": predictions,
         "metrics": metrics,
         "ci": ci,
         "misclassified": misclassified,

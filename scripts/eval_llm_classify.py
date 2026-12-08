@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """
-Score the LLM classification stage (llm_classify.py) against the
-hand-labeled set built by build_llm_eval_set.py, WITHOUT writing to the
-production `papers` table -- reads paper text read-only, calls
-llm_classify.classify_paper directly for each labeled paper, and reports
-relevance precision/recall/F1 plus tag-level micro precision/recall/F1
-(only over taxonomy phrases the human actually reviewed for a paper). Also prints running token/cost totals,
-since this script itself spends LLM API budget.
+Score the LLM classification stage (llm_classify.py) against the labels of
+an eval set in evals/ (default: llm-v1; see evals/README.md), WITHOUT
+writing to the production `papers` table -- reads paper text read-only,
+calls llm_classify.classify_paper directly for each labeled paper, and
+reports relevance precision/recall/F1 plus tag-level micro
+precision/recall/F1 (only over taxonomy phrases the labeller actually
+reviewed for a paper). Also prints running token/cost totals, since this
+script itself spends LLM API budget.
 
 Usage:
     python scripts/eval_llm_classify.py
     python scripts/eval_llm_classify.py --limit 10   # cheap smoke-test
     python scripts/eval_llm_classify.py --bootstrap 0   # skip confidence intervals
     python scripts/eval_llm_classify.py --no-log        # don't append to data/eval_runs.jsonl
+    python scripts/eval_llm_classify.py --set llm-v1 --gold-policy human-only
+
+Gold labels are resolved from evals/labels/annotations.jsonl under
+--gold-policy; the header says how many came from humans, LLM judges or
+the legacy migration, and how many were contested (left out). Against LLM
+labels the metrics measure agreement with that judge, not accuracy. The
+run log records the classifier's PROMPT_SHA and every prediction.
 
 After the totals it lists the relevance false positives / negatives and,
 per paper, the reviewed taxonomy phrases the model missed or wrongly added.
@@ -41,22 +49,24 @@ from _eval_common import (  # noqa: E402
     RUN_LOG_PATH,
     YELLOW,
     Counts,
+    add_gold_args,
     append_run_log,
     bootstrap_ci,
     build_run_record,
     ci_note_lines,
     fmt_metric,
-    load_eval_set_or_exit,
+    load_set_or_exit,
     metrics_dict,
     non_negative_int,
     outcome,
     prf1,
     truncate,
 )
+from _labels import gold_fields, load_annotations, resolve_set  # noqa: E402
 
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
-from aisafety_pipeline.llm_classify import TokenUsage, classify_paper, estimate_cost  # noqa: E402
+from aisafety_pipeline.llm_classify import PROMPT_SHA, TokenUsage, classify_paper, estimate_cost  # noqa: E402
 
 
 @dataclass
@@ -64,12 +74,12 @@ class PaperResult:
     relevance: Counts
     tags: Counts
     missed: list[str] = field(default_factory=list)  # reviewed-correct phrases the model didn't predict
-    extra: list[str] = field(default_factory=list)   # predicted phrases the human marked wrong
+    extra: list[str] = field(default_factory=list)   # predicted phrases the gold label marks wrong
 
 
 def score_paper(gold_relevant: bool, gold_tags: dict[str, bool],
                 pred_relevant: bool, pred_tags: set[str]) -> PaperResult:
-    """Score one paper. Tags are scored only over phrases the human reviewed;
+    """Score one paper. Tags are scored only over phrases the labeller reviewed;
     an unreviewed predicted phrase counts for nothing either way."""
     missed = [ph for ph, ok in gold_tags.items() if ok and ph not in pred_tags]
     extra = [ph for ph, ok in gold_tags.items() if not ok and ph in pred_tags]
@@ -113,19 +123,27 @@ def print_listings(results: dict[str, PaperResult], titles: dict[str, str]) -> N
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=None, help="PostgreSQL DSN; defaults to $DATABASE_URL")
-    ap.add_argument("--eval-set", default="data/llm_eval_set.json")
     ap.add_argument("--model", default=config.LLM_MODEL)
     ap.add_argument("--limit", type=int, default=None, help="Score at most N eval-set papers")
     ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
+    add_gold_args(ap, "llm-v1")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
 
-    eval_path = Path(args.eval_set)
-    eval_set = load_eval_set_or_exit(eval_path, "build_llm_eval_set.py")
+    eval_set, eval_path = load_set_or_exit(args.set)
+    annotations = load_annotations()
+    gold_kw = {"policy": args.gold_policy, "rubric_sha": args.rubric_sha}
+    rel_gold = resolve_set(eval_set["aids"], annotations, "relevant", **gold_kw)
+    tag_gold = resolve_set(eval_set["aids"], annotations, "tags", **gold_kw)
+    print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {rel_gold.header()}")
+    print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {tag_gold.header()}")
 
-    ids = list(eval_set.keys())
+    # A paper is scored only if its relevance has a gold label; its tags
+    # are scored over the phrases its tag gold reviewed (none if it has no
+    # tag gold, e.g. a paper labelled not relevant).
+    ids = [aid for aid in eval_set["aids"] if aid in rel_gold.gold]
     if args.limit is not None:
         ids = ids[: args.limit]
 
@@ -146,17 +164,17 @@ def main() -> int:
         print(f"{YELLOW}eval:{RESET} no scorable papers.")
         return 1
 
-    print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r}\n")
+    print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r} prompt_sha={PROMPT_SHA}\n")
 
     results: dict[str, PaperResult] = {}
+    predictions: dict[str, dict] = {}
     total_usage = TokenUsage()
     error_ids: list[str] = []
 
     for pid in ids:
         title, summary = text_by_id[pid]
-        entry = eval_set[pid]
-        gold_relevant = entry["relevant"]
-        gold_tags: dict[str, bool] = entry.get("tags") or {}
+        gold_relevant = rel_gold.gold[pid].value
+        gold_tags: dict[str, bool] = tag_gold.gold[pid].value if pid in tag_gold.gold else {}
 
         try:
             classification, usage = classify_paper(title, summary or "", model=args.model)
@@ -170,6 +188,8 @@ def main() -> int:
         total_usage.completion_tokens += usage.completion_tokens
 
         results[pid] = score_paper(gold_relevant, gold_tags, classification.relevant, set(classification.tags))
+        predictions[pid] = {"relevant": classification.relevant, "tags": classification.tags,
+                            "confidence": classification.confidence, "reason": classification.reason}
 
     rel = sum((r.relevance for r in results.values()), Counts())
     tag = sum((r.tags for r in results.values()), Counts())
@@ -207,7 +227,11 @@ def main() -> int:
         record = build_run_record(
             "eval_llm_classify",
             eval_set_path=eval_path,
+            eval_set_name=eval_set["name"],
             n_papers=len(results),
+            gold=gold_fields([rel_gold, tag_gold], args.rubric_sha),
+            prompt_sha=PROMPT_SHA,
+            predictions=predictions,
             metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag)},
             ci={"relevance": rel_ci, "tags": tag_ci},
             misclassified={

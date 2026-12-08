@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Score the stage-2 centroid filter against the hand-labeled set built by
-build_relevance_eval_set.py, sweeping tau (raw cosine similarity to the
+Score the stage-2 centroid filter against the relevance labels of an eval
+set in evals/ (default: relevance-v1; see evals/README.md), sweeping tau (raw cosine similarity to the
 seed centroid) so its precision/recall trade-off can be checked before
 changing STAGE2_CENTROID_TAU, instead of by eyeballing `filter` output.
 
@@ -12,6 +12,12 @@ Usage:
     python scripts/eval_filter.py --at 0.90   # also list errors at tau=0.90
     python scripts/eval_filter.py --bootstrap 0   # skip confidence intervals
     python scripts/eval_filter.py --no-log        # don't append to data/eval_runs.jsonl
+    python scripts/eval_filter.py --set llm-v1 --gold-policy human-only
+
+Gold labels are resolved from evals/labels/annotations.jsonl under
+--gold-policy; the header says how many came from humans, LLM judges or
+the legacy migration, and how many were contested (left out). Against LLM
+labels the metrics measure agreement with that judge, not accuracy.
 
 Confidence intervals are a percentile bootstrap over the labeled papers.
 They show how much the numbers could move with a different sample of
@@ -38,6 +44,7 @@ from _eval_common import (  # noqa: E402
     RUN_LOG_PATH,
     YELLOW,
     Counts,
+    add_gold_args,
     append_run_log,
     bootstrap_ci,
     build_run_record,
@@ -45,13 +52,14 @@ from _eval_common import (  # noqa: E402
     file_fingerprint,
     fmt_metric,
     fmt_tau,
-    load_eval_set_or_exit,
+    load_set_or_exit,
     metrics_dict,
     non_negative_int,
     outcome,
     prf1,
     truncate,
 )
+from _labels import gold_fields, load_annotations, resolve_set  # noqa: E402
 
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.filters import (  # noqa: E402
@@ -132,7 +140,6 @@ def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[s
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=None, help="PostgreSQL DSN; defaults to $DATABASE_URL")
-    ap.add_argument("--eval-set", default="data/relevance_eval_set.json")
     ap.add_argument("--seeds", default="seeds.txt")
     ap.add_argument("--sweep", default="0.80:0.98:0.01", help="lo:hi:step for the tau range")
     ap.add_argument("--at", type=float, default=None, metavar="TAU",
@@ -140,14 +147,20 @@ def main() -> int:
     ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
+    add_gold_args(ap, "relevance-v1")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
 
-    eval_path = Path(args.eval_set)
-    eval_set = load_eval_set_or_exit(eval_path, "build_relevance_eval_set.py")
+    eval_set, eval_path = load_set_or_exit(args.set)
+    resolved = resolve_set(eval_set["aids"], load_annotations(), "relevant", args.gold_policy,
+                           rubric_sha=args.rubric_sha)
+    print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {resolved.header()}")
+    if not resolved.gold:
+        print(f"{YELLOW}eval:{RESET} no papers in this set have a gold relevance label under this policy.")
+        return 1
 
-    labels = {pid: entry["relevant"] for pid, entry in eval_set.items()}
-    titles = {pid: entry.get("title") or "" for pid, entry in eval_set.items()}
+    labels = {pid: g.value for pid, g in resolved.gold.items()}
+    titles = eval_set["titles"]
     ids = list(labels.keys())
     n_pos = sum(labels.values())
     print(f"{BLUE}eval:{RESET} {len(ids)} papers labeled ({n_pos} relevant, {len(ids) - n_pos} not)\n")
@@ -191,7 +204,11 @@ def main() -> int:
         record = build_run_record(
             "eval_filter",
             eval_set_path=eval_path,
+            eval_set_name=eval_set["name"],
             n_papers=len(ids),
+            gold=gold_fields([resolved], args.rubric_sha),
+            prompt_sha=None,  # the centroid filter has no prompt
+            predictions={pid: {"score": scores[pid]} for pid in ids},
             metrics={k: v["metrics"] for k, v in at_tau.items()},
             ci={k: v["ci"] for k, v in at_tau.items()},
             misclassified={k: v["misclassified"] for k, v in at_tau.items()},
