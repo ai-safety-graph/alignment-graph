@@ -7,11 +7,15 @@ import pytest
 from aisafety_pipeline.llm_classify import (
     _FEW_SHOT_EXAMPLES,
     _RESPONSE_JSON_SCHEMA,
+    _UPDATE_LLM_TEMPLATE,
+    PROMPT_SHA,
+    SYSTEM_PROMPT,
     LlmParseError,
     build_batch_request_line,
     build_system_prompt,
     parse_batch_output_line,
     parse_response,
+    prompt_sha,
 )
 from aisafety_pipeline.taxonomy import TAXONOMY, TAXONOMY_DESCRIPTIONS
 
@@ -189,7 +193,7 @@ class _FakeWriteConn:
 
 
 def _rows(n):
-    return [(f"id{i}", True, 0.9, [], "r", "m", None) for i in range(n)]
+    return [(f"id{i}", True, 0.9, [], "r", "m", None, "sha") for i in range(n)]
 
 
 def test_write_results_commits_after_every_chunk(monkeypatch):
@@ -242,3 +246,22 @@ def test_write_results_gives_up_after_repeated_connection_failures(monkeypatch):
 
     with pytest.raises(psycopg2.OperationalError):
         llm_classify._write_results_committed(_FakeWriteConn(), _rows(5))
+
+
+def test_prompt_sha_is_short_hex_of_the_current_prompt():
+    assert len(PROMPT_SHA) == 12
+    int(PROMPT_SHA, 16)
+    assert prompt_sha() == PROMPT_SHA
+
+
+def test_prompt_sha_changes_with_prompt_text_and_schema_order():
+    assert prompt_sha(SYSTEM_PROMPT + " ") != PROMPT_SHA
+    props = _RESPONSE_JSON_SCHEMA["schema"]["properties"]
+    reordered = {**_RESPONSE_JSON_SCHEMA,
+                 "schema": {**_RESPONSE_JSON_SCHEMA["schema"], "properties": dict(reversed(props.items()))}}
+    # Key order is part of the prompt (strict outputs follow it), so it must count.
+    assert prompt_sha(schema=reordered) != PROMPT_SHA
+
+
+def test_update_template_has_one_placeholder_per_row_field():
+    assert _UPDATE_LLM_TEMPLATE.count("%s") == len(_rows(1)[0])

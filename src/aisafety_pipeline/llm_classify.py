@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import random
 import tempfile
@@ -232,6 +233,20 @@ def build_system_prompt(
 SYSTEM_PROMPT = build_system_prompt()
 
 
+def prompt_sha(system_prompt: str = SYSTEM_PROMPT, schema: dict = _RESPONSE_JSON_SCHEMA) -> str:
+    """Short fingerprint of everything that shapes a verdict besides the model:
+    the system prompt (guidelines, taxonomy, few-shot examples) and the
+    response schema. The schema is dumped without sort_keys because its key
+    order is itself part of the prompt (strict outputs follow it)."""
+    payload = system_prompt + "\n" + json.dumps(schema, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+# Stored in papers.llm_prompt_sha and logged by the eval scripts, so verdicts
+# from different prompt versions can be told apart.
+PROMPT_SHA = prompt_sha()
+
+
 def build_user_message(title: str, abstract: str) -> str:
     return f"Title: {title}\n\nAbstract: {abstract}"
 
@@ -453,10 +468,12 @@ _UPDATE_LLM = """
       llm_reason = v.reason,
       llm_model = v.model,
       llm_classified_at = v.classified_at,
+      llm_prompt_sha = v.prompt_sha,
       llm_batch_id = NULL
-    FROM (VALUES %s) AS v(id, relevant, confidence, tags, reason, model, classified_at)
+    FROM (VALUES %s) AS v(id, relevant, confidence, tags, reason, model, classified_at, prompt_sha)
     WHERE p.id = v.id
 """
+_UPDATE_LLM_TEMPLATE = "(%s, %s::boolean, %s::real, %s::text[], %s::text, %s::text, %s::timestamptz, %s::text)"
 
 
 def _cost_str(model: str, usage: TokenUsage) -> str:
@@ -496,7 +513,7 @@ def classify_papers(
                 write_cur,
                 _UPDATE_LLM,
                 write_batch,
-                template="(%s, %s::boolean, %s::real, %s::text[], %s::text, %s::text, %s::timestamptz)",
+                template=_UPDATE_LLM_TEMPLATE,
             )
             conn.commit()
         write_batch = []
@@ -551,6 +568,7 @@ def classify_papers(
                         classification.reason,
                         model,
                         dt.datetime.now(dt.UTC),
+                        PROMPT_SHA,
                     ))
                     if len(write_batch) >= _LLM_WRITE_BATCH:
                         flush_writes()
@@ -908,7 +926,10 @@ def submit_batch(
         input_file_id=file_obj.id,
         endpoint=_BATCH_ENDPOINT,
         completion_window=_BATCH_COMPLETION_WINDOW,
-        metadata={"model": model, "n_requests": str(len(ids))},
+        # prompt_sha travels with the batch so collect_batch records the
+        # prompt the requests were built with, even if the code changed
+        # between submit and collect.
+        metadata={"model": model, "n_requests": str(len(ids)), "prompt_sha": PROMPT_SHA},
     )
 
     # Record the batch locally *before* the marking pass below: collect_batch
@@ -998,7 +1019,7 @@ def _write_results_committed(conn, rows: list[tuple]) -> None:
                     write_cur,
                     _UPDATE_LLM,
                     chunk,
-                    template="(%s, %s::boolean, %s::real, %s::text[], %s::text, %s::text, %s::timestamptz)",
+                    template=_UPDATE_LLM_TEMPLATE,
                 )
                 conn.commit()
                 break
@@ -1051,6 +1072,9 @@ def collect_batch(conn, batch_id: str, *, dry_run: bool = False, client=None) ->
     classified = relevant_count = errors = bad_tags = 0
     write_batch: list[tuple] = []
     model = batch.model or ""
+    # Batches submitted before prompt_sha was added to the metadata carry
+    # none; record NULL rather than guess.
+    batch_prompt_sha = (getattr(batch, "metadata", None) or {}).get("prompt_sha")
 
     for raw_line in output_text.splitlines():
         if not raw_line.strip():
@@ -1071,6 +1095,7 @@ def collect_batch(conn, batch_id: str, *, dry_run: bool = False, client=None) ->
             classification.reason,
             model,
             dt.datetime.now(dt.UTC),
+            batch_prompt_sha,
         ))
 
     for raw_line in error_text.splitlines():
