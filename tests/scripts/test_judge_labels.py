@@ -182,3 +182,35 @@ def test_write_run_appends_annotations_and_record(tmp_path):
     assert len(load_annotations(ann)) == 4
     assert rec["n_annotations"] == 4 and rec["incomplete"] == [B] and rec["mode"] == "direct"
     assert json.loads(runs.read_text())["cost_usd"] == pytest.approx(round(usage.cost(), 4))
+
+
+def test_write_run_refuses_a_run_already_written(tmp_path):
+    ann, runs = tmp_path / "a.jsonl", tmp_path / "runs.jsonl"
+    j = jl.Judgment("r", [], False, False)
+    kw = {"run_id": "run1", "ok": {A: [j, j]}, "usage": jl.Usage(), "batch": True, "errors": [], "incomplete": [],
+          "meta": {"model": "m", "prompt_sha": "p", "rubric_sha": "r"}, "annotations_path": ann, "runs_path": runs}
+    jl.write_run(**kw)
+    with pytest.raises(SystemExit):
+        jl.write_run(**kw)
+    assert len(load_annotations(ann)) == 2
+
+
+def test_pending_batches_are_skipped_until_collected(tmp_path):
+    ann, runs, bdir = tmp_path / "a.jsonl", tmp_path / "runs.jsonl", tmp_path / "batches"
+    bdir.mkdir()
+    manifest = {"batch_id": "b1", "run_id": "run1", "samples": 2, "custom_ids": {"p0-s0": A, "p0-s1": A},
+                "meta": {"model": "m", "prompt_sha": "p", "rubric_sha": "r"}}
+    (bdir / "b1.json").write_text(json.dumps(manifest))
+    kw = {"batch_dir": bdir, "annotations_path": ann, "runs_path": runs}
+    assert jl.pending_batch_aids("m", "p", "r", **kw) == {A: "b1"}
+    assert jl.pending_batch_aids("m", "p", "other", **kw) == {}
+    j = jl.Judgment("r", [], True, False)
+    jl.write_run(run_id="run1", ok={A: [j, j]}, meta=manifest["meta"], usage=jl.Usage(), batch=True, errors=[],
+                 incomplete=[], annotations_path=ann, runs_path=runs)
+    assert jl.pending_batch_aids("m", "p", "r", **kw) == {}
+
+
+def test_prompt_sha_covers_the_user_message_template(monkeypatch):
+    sha = jl.judge_prompt_sha()
+    monkeypatch.setattr(jl, "build_user_message", lambda t, a: f"Paper: {t}\n{a}")
+    assert jl.judge_prompt_sha() != sha

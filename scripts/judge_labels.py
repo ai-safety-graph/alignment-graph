@@ -121,11 +121,13 @@ ASSUMED_OUTPUT_TOKENS = 1200
 
 def judge_prompt_sha(model: str = JUDGE_MODEL, effort: str = JUDGE_EFFORT) -> str:
     """Version of everything that shapes a judgment besides the rubric: the
-    wrapper text, the output schema (key order kept, since it is part of the
-    prompt), the model and the effort. The rubric is versioned separately
-    as rubric_sha."""
+    wrapper text, the per-paper user message template (shared with the
+    classifier, so a change there must change this too), the output schema
+    (key order kept, since it is part of the prompt), the model and the
+    effort. The rubric is versioned separately as rubric_sha."""
     payload = json.dumps(
-        {"wrapper": JUDGE_WRAPPER, "schema": JUDGE_SCHEMA, "model": model, "effort": effort},
+        {"wrapper": JUDGE_WRAPPER, "user": build_user_message("{title}", "{abstract}"),
+         "schema": JUDGE_SCHEMA, "model": model, "effort": effort},
         ensure_ascii=False,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
@@ -312,7 +314,13 @@ def complete_papers(results: dict[str, list], samples: int) -> tuple[dict[str, l
 def write_run(*, run_id: str, ok: dict[str, list[Judgment]], meta: dict, usage: Usage, batch: bool,
               errors: list[dict], incomplete: list[str], annotations_path: Path = ANNOTATIONS_PATH,
               runs_path: Path = RUNS_PATH) -> dict:
-    """Append the run's annotations and its run record. Returns the record."""
+    """Append the run's annotations and its run record. Returns the record.
+
+    Refuses if the store already holds annotations of this run_id, so a
+    batch collected twice (two terminals, or a crash between the two
+    appends below) can never write its labels twice."""
+    if any(a["labeller"]["run_id"] == run_id for a in load_annotations(annotations_path)):
+        raise SystemExit(f"judge: run {run_id} is already in {annotations_path.name}; not writing it again.")
     records = []
     for aid, judgments in ok.items():
         for j in judgments:
@@ -335,6 +343,35 @@ def write_run(*, run_id: str, ok: dict[str, list[Judgment]], meta: dict, usage: 
     with runs_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return record
+
+
+def batch_collected(run_id: str, annotations_path: Path = ANNOTATIONS_PATH, runs_path: Path = RUNS_PATH) -> bool:
+    """Whether a run's results are already in the store (annotations or
+    run record): the annotations are authoritative."""
+    if any(a["labeller"]["run_id"] == run_id for a in load_annotations(annotations_path)):
+        return True
+    return runs_path.exists() and any(json.loads(line).get("run_id") == run_id
+                                      for line in runs_path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def pending_batch_aids(model: str, prompt_sha: str, rubric_sha_: str, batch_dir: Path = BATCH_DIR,
+                       annotations_path: Path = ANNOTATIONS_PATH, runs_path: Path = RUNS_PATH) -> dict[str, str]:
+    """aid -> batch id for papers in submitted batches of this judge
+    version that haven't been collected yet, so a re-run doesn't pay for
+    them twice. Collect those batches with --collect instead."""
+    out: dict[str, str] = {}
+    if not batch_dir.exists():
+        return out
+    for path in sorted(batch_dir.glob("*.json")):
+        m = json.loads(path.read_text(encoding="utf-8"))
+        meta = m["meta"]
+        if (meta["model"], meta["prompt_sha"], meta["rubric_sha"]) != (model, prompt_sha, rubric_sha_):
+            continue
+        if batch_collected(m["run_id"], annotations_path, runs_path):
+            continue
+        for aid in m["custom_ids"].values():
+            out[aid] = m["batch_id"]
+    return out
 
 
 def summarize(ok: dict[str, list[Judgment]]) -> str:
@@ -421,9 +458,8 @@ def collect_batch(client, batch_id: str, poll_sec: int = 30) -> tuple[dict, dict
         print(f"{YELLOW}judge:{RESET} no manifest {path}; was the batch submitted from this checkout?")
         sys.exit(1)
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    if RUNS_PATH.exists() and any(json.loads(line).get("batch_id") == batch_id
-                                  for line in RUNS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()):
-        print(f"{YELLOW}judge:{RESET} batch {batch_id} was already collected (see {RUNS_PATH.name}).")
+    if batch_collected(manifest["run_id"]):
+        print(f"{YELLOW}judge:{RESET} batch {batch_id} (run {manifest['run_id']}) was already collected.")
         sys.exit(1)
 
     while True:
@@ -501,8 +537,12 @@ def main() -> int:
     model, effort = JUDGE_MODEL, JUDGE_EFFORT
     prompt_sha, rsha = judge_prompt_sha(model, effort), rubric_sha()
     all_aids = [aid for name in args.sets for aid in load_set(name)["aids"]]
-    todo, skipped = select_aids(all_aids, load_annotations(), model=model, prompt_sha=prompt_sha,
-                                rubric_sha_=rsha, force=args.force, limit=args.limit)
+    pending = {} if args.force else pending_batch_aids(model, prompt_sha, rsha)
+    if pending:
+        print(f"{YELLOW}judge:{RESET} {len(pending)} paper(s) are in uncollected batch(es) "
+              f"{', '.join(sorted(set(pending.values())))}; skipping them (collect with --collect BATCH_ID)")
+    todo, skipped = select_aids([a for a in all_aids if a not in pending], load_annotations(), model=model,
+                                prompt_sha=prompt_sha, rubric_sha_=rsha, force=args.force, limit=args.limit)
     print(f"{BLUE}judge:{RESET} {model} effort={effort} prompt_sha={prompt_sha} rubric_sha={rsha}")
     print(f"{BLUE}judge:{RESET} sets {', '.join(args.sets)}: {len(todo)} to judge, "
           f"{len(skipped)} already judged by this version (--force to redo)")
