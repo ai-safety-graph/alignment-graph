@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -79,9 +79,21 @@ def make_annotation(
     return record
 
 
+def parse_ts(ts: str) -> datetime:
+    """An annotation's `ts` as an aware datetime. Compared as datetimes, not
+    text: `...:00.5Z` sorts before `...:00Z` as a string."""
+    parsed = datetime.fromisoformat(ts)
+    if parsed.tzinfo is None:
+        raise ValueError(f"timestamp {ts!r} has no timezone")
+    return parsed
+
+
 def validate_annotation(a: dict) -> None:
     def fail(msg: str) -> None:
         raise LabelStoreError(f"{msg}: {json.dumps(a, ensure_ascii=False)[:200]}")
+
+    if not isinstance(a, dict):
+        fail("an annotation must be a JSON object")
 
     if not isinstance(a.get("aid"), str) or not a["aid"].startswith("https://arxiv.org/abs/"):
         fail("aid must be a canonical arXiv abs URL")
@@ -105,8 +117,14 @@ def validate_annotation(a: dict) -> None:
             fail(f"labeller.{key} must be a string or null")
     if not isinstance(a.get("borderline"), bool):
         fail("borderline must be true or false")
-    if not isinstance(a.get("ts"), str):
-        fail("ts must be an ISO timestamp string")
+    try:
+        parse_ts(a.get("ts"))
+    except (TypeError, ValueError):
+        fail("ts must be an ISO 8601 timestamp with a timezone")
+    # is_legacy tests `is True`, so anything else would silently rank as a
+    # recorded judge.
+    if "legacy" in a and a["legacy"] is not True:
+        fail("legacy, when present, must be true")
 
 
 def load_annotations(path: Path = ANNOTATIONS_PATH) -> list[dict]:
@@ -179,7 +197,7 @@ def _latest_per_human(humans: list[dict]) -> list[dict]:
     latest judgment. (LLM samples are kept, since disagreement between
     samples of one judge is the signal for `contested`.)"""
     latest: dict[str, dict] = {}
-    for a in sorted(humans, key=lambda a: a["ts"]):
+    for a in sorted(humans, key=lambda a: parse_ts(a["ts"])):
         latest[a["labeller"]["id"]] = a
     return list(latest.values())
 
@@ -230,6 +248,12 @@ def _llm_gold(llms: list[dict], task: str) -> Gold | None:
     return _resolve_pool(pool, task, source, "unanimous")
 
 
+# Labeller tier of each gold source: tags are resolved from the same tier as
+# the paper's relevance gold (see resolve_tag_set).
+_TIER_OF_SOURCE = {"human": "human", "llm-consensus": "llm", "llm-single": "llm", "legacy": "legacy"}
+TIERS = ("human", "llm", "legacy")
+
+
 def resolve_gold(
     annotations: list[dict] | dict[tuple[str, str], list[dict]],
     aid: str,
@@ -237,6 +261,7 @@ def resolve_gold(
     policy: str = DEFAULT_POLICY,
     *,
     rubric_sha: str | None = None,
+    tier: str | None = None,
 ) -> Gold | None:
     """Resolve the gold label for (aid, task) under `policy`, or None if
     the policy leaves no annotation to resolve from.
@@ -246,13 +271,17 @@ def resolve_gold(
     that kind. LLM annotations must agree unanimously, humans by strict
     majority; otherwise the result is contested. `rubric_sha`, if given,
     keeps only LLM annotations made under that rubric (legacy labels have
-    none, so it excludes them). `annotations` is the list from
-    load_annotations or its index_annotations grouping.
+    none, so it excludes them). `tier`, if given, resolves only from that
+    kind of labeller: `human`, `llm` (recorded judges) or `legacy`.
+    `annotations` is the list from load_annotations or its
+    index_annotations grouping.
     """
     if policy not in POLICIES:
         raise LabelStoreError(f"unknown gold policy {policy!r}; expected one of {POLICIES}")
     if task not in TASKS:
         raise LabelStoreError(f"unknown task {task!r}; expected one of {TASKS}")
+    if tier is not None and tier not in TIERS:
+        raise LabelStoreError(f"unknown tier {tier!r}; expected one of {TIERS}")
     index = annotations if isinstance(annotations, dict) else index_annotations(annotations)
     group = index.get((aid, task), [])
 
@@ -260,6 +289,22 @@ def resolve_gold(
     llms = [a for a in group if a["labeller"]["kind"] == "llm"]
     if rubric_sha is not None:
         llms = [a for a in llms if a["labeller"].get("rubric_sha") == rubric_sha]
+
+    if tier == "human":
+        humans = humans if policy != "llm-only" else []
+        if task == "tags":
+            # A human's tags count only while their own latest relevance
+            # call is still "relevant": tags given before they changed their
+            # mind to "not relevant" are stale.
+            rel_humans = _latest_per_human([a for a in index.get((aid, "relevant"), [])
+                                            if a["labeller"]["kind"] == "human"])
+            still_relevant = {a["labeller"]["id"] for a in rel_humans if a["value"] is True}
+            humans = [a for a in humans if a["labeller"]["id"] in still_relevant]
+        return _resolve_pool(humans, task, "human", "majority") if humans else None
+    if tier is not None:
+        if policy == "human-only":
+            return None
+        return _llm_gold([a for a in llms if is_legacy(a) == (tier == "legacy")], task)
 
     if policy != "llm-only" and humans:
         return _resolve_pool(humans, task, "human", "majority")
@@ -277,6 +322,22 @@ class ResolvedSet:
     gold: dict[str, Gold]  # aid -> scorable gold (contested excluded)
     contested: list[str]
     unlabeled: list[str]
+    # Tags only: papers whose relevance gold is false, so there are no tags
+    # to score (resolve_tag_set).
+    not_relevant: list[str] = field(default_factory=list)
+
+    def restrict(self, aids) -> ResolvedSet:
+        """The gold of just these papers, e.g. the ones a run actually
+        scored, so a run log's label counts and gold_sha describe what was
+        scored. Contested/unlabeled/not-relevant lists are restricted too."""
+        keep = set(aids)
+        return ResolvedSet(
+            self.task, self.policy,
+            {aid: g for aid, g in self.gold.items() if aid in keep},
+            [aid for aid in self.contested if aid in keep],
+            [aid for aid in self.unlabeled if aid in keep],
+            [aid for aid in self.not_relevant if aid in keep],
+        )
 
     def source_counts(self) -> dict[str, int]:
         counts = {s: 0 for s in SOURCES}
@@ -284,6 +345,8 @@ class ResolvedSet:
             counts[g.source] += 1
         counts[CONTESTED] = len(self.contested)
         counts["unlabeled"] = len(self.unlabeled)
+        if self.task == "tags":
+            counts["not-relevant"] = len(self.not_relevant)
         return counts
 
     def contested_tag_count(self) -> int:
@@ -325,6 +388,41 @@ def resolve_set(
         else:
             gold[aid] = g
     return ResolvedSet(task, policy, gold, contested, unlabeled)
+
+
+def resolve_tag_set(
+    rel: ResolvedSet,
+    annotations: list[dict] | dict[tuple[str, str], list[dict]],
+    *,
+    rubric_sha: str | None = None,
+) -> ResolvedSet:
+    """Tag gold for the papers of a relevance ResolvedSet, consistent with
+    their relevance gold:
+
+    - a paper whose relevance gold is false has no tags to score
+      (`not_relevant`), whatever older tag labels say;
+    - otherwise its tags come from the same tier of labeller as its
+      relevance gold, so a human's relevance call is never paired with an
+      LLM's or a legacy label's tags.
+
+    Papers without scorable relevance gold are left out entirely.
+    """
+    if rel.task != "relevant":
+        raise LabelStoreError("resolve_tag_set needs a 'relevant' ResolvedSet")
+    index = annotations if isinstance(annotations, dict) else index_annotations(annotations)
+    out = ResolvedSet("tags", rel.policy, {}, [], [], [])
+    for aid, rg in rel.gold.items():
+        if rg.value is False:
+            out.not_relevant.append(aid)
+            continue
+        g = resolve_gold(index, aid, "tags", rel.policy, rubric_sha=rubric_sha, tier=_TIER_OF_SOURCE[rg.source])
+        if g is None:
+            out.unlabeled.append(aid)
+        elif g.contested:
+            out.contested.append(aid)
+        else:
+            out.gold[aid] = g
+    return out
 
 
 def gold_fields(resolved: list[ResolvedSet], rubric_sha: str | None = None) -> dict:
@@ -428,3 +526,18 @@ def human_labelled(annotations: list[dict], labeller_id: str, task: str) -> set[
     """Aids this human has already labelled for `task`."""
     return {a["aid"] for a in annotations
             if a["task"] == task and a["labeller"]["kind"] == "human" and a["labeller"]["id"] == labeller_id}
+
+
+def human_done_for_llm_set(annotations: list[dict], labeller_id: str) -> set[str]:
+    """Aids this human has fully labelled for the LLM classifier: their
+    latest relevance call is "not relevant" (no tags to give), or they have
+    given tags. A paper they only judged for relevance (in
+    build_relevance_eval_set.py, or by skipping every tag phrase) is not
+    done: it still needs tags, so it is offered again. Answering its
+    relevance again just appends a newer judgment, and the latest wins."""
+    mine = [a for a in annotations if a["labeller"]["kind"] == "human" and a["labeller"]["id"] == labeller_id]
+    latest_rel: dict[str, dict] = {}
+    for a in sorted((a for a in mine if a["task"] == "relevant"), key=lambda a: parse_ts(a["ts"])):
+        latest_rel[a["aid"]] = a
+    tagged = {a["aid"] for a in mine if a["task"] == "tags"}
+    return tagged | {aid for aid, a in latest_rel.items() if a["value"] is False}

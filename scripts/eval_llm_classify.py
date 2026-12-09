@@ -62,7 +62,7 @@ from _eval_common import (  # noqa: E402
     prf1,
     truncate,
 )
-from _labels import gold_fields, load_annotations, resolve_set  # noqa: E402
+from _labels import gold_fields, load_annotations, resolve_set, resolve_tag_set  # noqa: E402
 
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
@@ -136,13 +136,14 @@ def main() -> int:
     annotations = load_annotations()
     gold_kw = {"policy": args.gold_policy, "rubric_sha": args.rubric_sha}
     rel_gold = resolve_set(eval_set["aids"], annotations, "relevant", **gold_kw)
-    tag_gold = resolve_set(eval_set["aids"], annotations, "tags", **gold_kw)
+    tag_gold = resolve_tag_set(rel_gold, annotations, rubric_sha=args.rubric_sha)
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {rel_gold.header()}")
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {tag_gold.header()}")
 
-    # A paper is scored only if its relevance has a gold label; its tags
-    # are scored over the phrases its tag gold reviewed (none if it has no
-    # tag gold, e.g. a paper labelled not relevant).
+    # A paper is scored only if its relevance has a gold label. Its tags are
+    # scored over the phrases its tag gold reviewed: none if its relevance
+    # gold is false, or if the labeller tier behind its relevance gold
+    # gave no tags (resolve_tag_set).
     ids = [aid for aid in eval_set["aids"] if aid in rel_gold.gold]
     if args.limit is not None:
         ids = ids[: args.limit]
@@ -229,7 +230,9 @@ def main() -> int:
             eval_set_path=eval_path,
             eval_set_name=eval_set["name"],
             n_papers=len(results),
-            gold=gold_fields([rel_gold, tag_gold], args.rubric_sha),
+            # Over the scored papers only, so a --limit run doesn't log the
+            # full set's label counts and gold_sha.
+            gold=gold_fields([rel_gold.restrict(results), tag_gold.restrict(results)], args.rubric_sha),
             prompt_sha=PROMPT_SHA,
             predictions=predictions,
             metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag)},

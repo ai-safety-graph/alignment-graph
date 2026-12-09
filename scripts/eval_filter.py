@@ -206,7 +206,7 @@ def main() -> int:
             eval_set_path=eval_path,
             eval_set_name=eval_set["name"],
             n_papers=len(ids),
-            gold=gold_fields([resolved], args.rubric_sha),
+            gold=gold_fields([resolved.restrict(ids)], args.rubric_sha),  # scored papers only
             prompt_sha=None,  # the centroid filter has no prompt
             predictions={pid: {"score": scores[pid]} for pid in ids},
             metrics={k: v["metrics"] for k, v in at_tau.items()},
