@@ -73,7 +73,7 @@ Generates SPECTER2 embeddings (`papers.embedding`, CLI `embed`) for every stage-
 
 ### `llm_classify.py`
 
-LLM-based combined relevance + taxonomy classification (post stage-2), via OpenAI — the live source of the tags served by the API. Supports sync classification (`classify_papers`, CLI `llm-classify`) and the OpenAI Batch API (`submit_batch`/`collect_batch`, CLI `llm-classify-submit`/`llm-classify-collect`), plus `run_until_done` (CLI `llm-classify-run`) which loops submit→wait→collect until the whole corpus is classified — the recommended production command. Writes to `papers` via `_UPDATE_LLM`: `llm_relevant`, `llm_confidence`, `llm_tags`, `llm_reason`, `llm_model`, `llm_classified_at`, `llm_batch_id`.
+LLM-based combined relevance + taxonomy classification (post stage-2), via OpenAI — the live source of the tags served by the API. Supports sync classification (`classify_papers`, CLI `llm-classify`) and the OpenAI Batch API (`submit_batch`/`collect_batch`, CLI `llm-classify-submit`/`llm-classify-collect`), plus `run_until_done` (CLI `llm-classify-run`) which loops submit→wait→collect until the whole corpus is classified — the recommended production command. Writes to `papers` via `_UPDATE_LLM`: `llm_relevant`, `llm_confidence`, `llm_tags`, `llm_reason`, `llm_model`, `llm_classified_at`, `llm_prompt_sha` (`PROMPT_SHA`, a short sha256 of the prompt and response schema; NULL for rows classified before it was recorded), `llm_batch_id`.
 
 Eligible papers are `ai_stage2_keep = TRUE` rows not yet classified and not in flight (`llm_batch_id IS NULL`), unless `--force`. In-flight batches are tracked under the `llm_batches` key in `pipeline_state`. Each submitted batch is capped at 50k requests, ~190 MB of JSONL, and `LLM_BATCH_MAX_ENQUEUED_TOKENS` estimated tokens (OpenAI's org-wide enqueued-token limit); `llm-classify-submit` refuses to submit while other tracked batches are still processing unless `--allow-concurrent`.
 
@@ -145,7 +145,7 @@ Raw upstream metadata from OAI harvest. Columns: `id`, `title`, `authors`, `publ
 
 Working set and pipeline state.
 
-Columns: `id`, `title`, `authors`, `published`, `summary`, `link`, `ai_regex_hit`, `ai_sem_sim`, `ai_stage2_keep`, `ai_stage2_reason`, `domain_tag`, `graph_x`, `graph_y`, `embedding vector(768)` (SPECTER2), `embedding_topic vector(768)` (BGE), plus LLM classification columns `llm_relevant`, `llm_confidence`, `llm_tags`, `llm_reason`, `llm_model`, `llm_classified_at`, `llm_batch_id` (written by `llm_classify.py`; these are what the API reads), and peer-review columns `peer_reviewed`, `venue`, `venue_type`, `venue_source`, `venue_derived_at`, `openalex_checked_at` (written by `venue.py`)
+Columns: `id`, `title`, `authors`, `published`, `summary`, `link`, `ai_regex_hit`, `ai_sem_sim`, `ai_stage2_keep`, `ai_stage2_reason`, `domain_tag`, `graph_x`, `graph_y`, `embedding vector(768)` (SPECTER2), `embedding_topic vector(768)` (BGE), plus LLM classification columns `llm_relevant`, `llm_confidence`, `llm_tags`, `llm_reason`, `llm_model`, `llm_classified_at`, `llm_prompt_sha`, `llm_batch_id` (written by `llm_classify.py`; these are what the API reads), and peer-review columns `peer_reviewed`, `venue`, `venue_type`, `venue_source`, `venue_derived_at`, `openalex_checked_at` (written by `venue.py`)
 
 ### `paper_related`
 
