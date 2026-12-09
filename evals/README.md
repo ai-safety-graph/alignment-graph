@@ -41,6 +41,7 @@ Its version, `rubric_sha`, is the first 12 hex characters of a sha256 over the f
 |---|---|---|
 | `llm-v1` | 50 | The LLM classifier, on relevance and tags. Legacy labels. |
 | `relevance-v1` | 30 | The stage-2 centroid filter, on relevance. Legacy labels. |
+| `canary` | 14 | The judge itself. Unambiguous papers whose expected answer is the stratum (`clear-safety` / `clear-unrelated`), not an annotation. `judge_report.py` requires 100%. Built by `scripts/make_canary_set.py`. |
 
 ## Annotations: `labels/annotations.jsonl`
 
@@ -61,6 +62,31 @@ The file is append-only, with one judgment per line. Never edit or delete a line
 - **`prompt_sha` and `rubric_sha`** record which judge prompt and which version of `evals/rubric.md` produced the label (`null` if unknown).
 - **`run_id`** groups the annotations of one labelling run or session.
 - **`"legacy": true`** marks the 111 annotations migrated from the old `data/*_eval_set.json` files by `scripts/migrate_eval_sets.py`: a relevance label for each of 80 papers, plus a tags label for the 31 of them labelled relevant. Claude made them, but nothing recorded the model, prompt or rubric (`labeller.id` is `claude-unrecorded`). They are **not** human labels.
+
+## The Claude judge
+
+`scripts/judge_labels.py` labels the papers of one or more sets with a Claude judge (`claude-opus-5-5`, effort `medium`) and appends `kind: llm` annotations here:
+
+```
+uv sync --extra judge                                    # the anthropic SDK
+python scripts/judge_labels.py --set llm-v1 --dry-run    # cost estimate, no API call
+python scripts/judge_labels.py --set llm-v1 --batch      # Message Batches API, half price
+python scripts/judge_report.py                           # validate the judge
+```
+
+How it works:
+- **Prompt.** The judge's system prompt is `rubric.md`, inside a short wrapper. It sees only the title and abstract, never the classifier's verdict.
+- **Output.** It answers in the order `rationale`, `tags`, `relevant`, `borderline`.
+- **Samples.** Each paper is judged twice in one run. Samples that disagree make the paper `contested`.
+- **Tags.** A relevant sample also writes a `tags` annotation covering every taxonomy phrase.
+- **Versions.** Every annotation records the model, the judge `prompt_sha` (wrapper, schema, model and effort) and the `rubric_sha`. Papers already judged by the same version are skipped.
+- **Run records.** Each run appends a record to `labels/runs.jsonl` (usage, cost, errors and unwritten papers), so the store says how every label was paid for.
+
+`scripts/judge_report.py` checks the judge without humans:
+- self-agreement between its two samples (flip rate, Cohen's kappa);
+- agreement with the legacy labels, listing every disagreement with the judge's rationales for a person to read;
+- the canary set;
+- the borderline rate.
 
 ## Gold policy
 
@@ -89,7 +115,7 @@ The gold label's **source** is one of `human`, `llm-consensus` (two or more agre
 gold (relevant, prefer-human): 0 human, 50 legacy, 0 contested
 ```
 
-The run log records these counts, so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy.
+The run log records these counts, plus the judges behind the gold (`gold_judges`: labeller id and rubric_sha per task), so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy, and the eval scripts say so, e.g. `metrics below are agreement with judge claude-opus-5-5 under rubric c4b2a0689d20, not accuracy`.
 
 ## Adding human labels
 
