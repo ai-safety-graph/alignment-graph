@@ -50,6 +50,9 @@ test = [
   # venue-enrich's error handling tests build real requests exceptions
   "requests==2.32.4",
 ]
+judge = [
+    "anthropic>=2.19.0",
+]
 
 [project.scripts]
 aisafety-pipeline = "aisafety_pipeline.utils:cli_entry"
