@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EVALS_DIR = REPO_ROOT / "evals"
 ANNOTATIONS_PATH = EVALS_DIR / "labels" / "annotations.jsonl"
 SETS_DIR = EVALS_DIR / "sets"
+RUBRIC_PATH = EVALS_DIR / "rubric.md"
 
 TASKS = ("relevant", "tags")
 LABELLER_KINDS = ("llm", "human")
@@ -38,6 +39,14 @@ _SET_KEYS = ("name", "description", "sampling_frame", "created", "aids", "strata
 
 class LabelStoreError(ValueError):
     pass
+
+
+def rubric_sha(path: Path = RUBRIC_PATH) -> str:
+    """Version of the labelling rubric: the first 12 hex characters of a
+    sha256 over the file's bytes. Recorded as `labeller.rubric_sha` on
+    every judge annotation, so any edit to the rubric starts a new label
+    version."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
 
 
 # --- annotations ---------------------------------------------------------------
