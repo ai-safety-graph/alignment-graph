@@ -75,3 +75,14 @@ gold (relevant, prefer-human): 0 human, 50 legacy, 0 contested
 ```
 
 The run log records these counts, so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy.
+
+## Adding human labels
+
+`scripts/build_llm_eval_set.py` and `scripts/build_relevance_eval_set.py` sample papers and ask you y/n questions. Each answer is appended here as a `"kind": "human"` annotation:
+
+```
+python scripts/build_llm_eval_set.py --labeller <your-handle> --n 20
+python scripts/build_relevance_eval_set.py --labeller <your-handle> --n 20 --set relevance-human-v1
+```
+
+`--set` also adds the papers you reviewed to that set, creating the set if needed. Papers you have already labelled are skipped. A human label on a paper that is already in a set (such as `llm-v1`) takes effect there straight away under `prefer-human`. Commit `evals/` afterwards.

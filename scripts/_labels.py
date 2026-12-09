@@ -327,6 +327,19 @@ def resolve_set(
     return ResolvedSet(task, policy, gold, contested, unlabeled)
 
 
+def gold_fields(resolved: list[ResolvedSet], rubric_sha: str | None = None) -> dict:
+    """The run-log keys describing what a run was scored against."""
+    policies = {rs.policy for rs in resolved}
+    if len(policies) != 1:
+        raise LabelStoreError(f"resolved sets use different policies: {sorted(policies)}")
+    return {
+        "gold_policy": policies.pop(),
+        "gold_rubric_sha": rubric_sha,
+        "label_sources": {rs.task: rs.source_counts() for rs in resolved},
+        "gold_sha": {rs.task: rs.fingerprint() for rs in resolved},
+    }
+
+
 # --- eval sets -----------------------------------------------------------------
 
 
@@ -391,3 +404,27 @@ def save_set(s: dict, path: Path | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(s, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return path
+
+
+def add_to_set(name_or_path: str, aid: str, title: str, *, description: str, sampling_frame: str,
+               stratum: str | None = None) -> Path:
+    """Add one paper to a set (created with the given description and
+    sampling frame if it doesn't exist yet). A paper already in it is left
+    alone. Used by the human-labelling builders."""
+    path = set_path(name_or_path)
+    if path.exists():
+        s = load_set(name_or_path)
+    else:
+        s = make_set(path.stem, description=description, sampling_frame=sampling_frame, aids=[])
+    if aid not in s["aids"]:
+        s["aids"].append(aid)
+        s["titles"][aid] = title
+        if stratum is not None:
+            s["strata"][aid] = stratum
+    return save_set(s, path)
+
+
+def human_labelled(annotations: list[dict], labeller_id: str, task: str) -> set[str]:
+    """Aids this human has already labelled for `task`."""
+    return {a["aid"] for a in annotations
+            if a["task"] == task and a["labeller"]["kind"] == "human" and a["labeller"]["id"] == labeller_id}

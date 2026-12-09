@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-Interactively build a hand-labeled ground-truth set for stage-2 relevance
-("is this paper actually about AI safety/alignment?"), by sampling papers
-that made it past stage 1 and asking a human to judge each one -- so
-the stage-2 centroid filter (at different tau) can be scored against a fixed yardstick instead of eyeballed sample
-output.
+Human labelling for stage-2 relevance ("is this paper actually about AI
+safety/alignment?"): samples papers that made it past stage 1 and asks you
+to judge each one, so the stage-2 centroid filter (at different tau) can be
+scored against a fixed yardstick (eval_filter.py). Every answer is appended
+to the committed label store (evals/labels/annotations.jsonl) as a
+`"kind": "human"` annotation under --labeller, which the default
+`prefer-human` gold policy ranks above any LLM label (see evals/README.md).
+Papers you have already labelled are skipped. --set also adds each
+reviewed paper to that eval set (created if needed), with its stratum.
 
 Scope / known limitation: this samples from `papers` (stage-1 survivors
 only), stratified across the current ai_regex_hit / ai_stage2_keep split
@@ -17,13 +21,12 @@ CLAUDE.md-adjacent discussion) that would need sampling from `papers_raw`
 and embedding candidates that currently never get embedded.
 
 Usage:
-    python scripts/build_relevance_eval_set.py --n 30
-    python scripts/build_relevance_eval_set.py --n 30 --out data/relevance_eval_set.json
+    python scripts/build_relevance_eval_set.py --labeller alice --n 30
+    python scripts/build_relevance_eval_set.py --labeller alice --n 30 --set relevance-human-v1
 """
 from __future__ import annotations
 
 import argparse
-import json
 import random
 import sys
 from pathlib import Path
@@ -36,20 +39,26 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from _labels import (  # noqa: E402
+    add_to_set,
+    append_annotations,
+    human_labelled,
+    load_annotations,
+    make_annotation,
+    now_ts,
+)
+
 from aisafety_pipeline.db import connect  # noqa: E402
 
 GREEN = "\033[92m"; YELLOW = "\033[93m"; BLUE = "\033[94m"; RESET = "\033[0m"
 
 
-def load_eval_set(path: Path) -> dict:
-    if path.exists():
-        return json.loads(path.read_text())
-    return {}
+SAMPLING_FRAME = ("all of papers (stage-1 survivors), round-robin across (ai_regex_hit, ai_stage2_keep) "
+                  "strata (build_relevance_eval_set.py)")
 
 
-def save_eval_set(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True))
+def stratum(row: dict) -> str:
+    return f"regex_hit={bool(row['ai_regex_hit'])},stage2_keep={bool(row['ai_stage2_keep'])}"
 
 
 def prompt_yes_no(prompt: str) -> bool | None:
@@ -92,14 +101,14 @@ def stratified_sample(rows: list[dict], n: int, rng: random.Random) -> list[dict
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=None, help="PostgreSQL DSN; defaults to $DATABASE_URL")
+    ap.add_argument("--labeller", required=True, help="Your handle, recorded on every label you give")
     ap.add_argument("--n", type=int, default=30, help="Number of new papers to review this session")
-    ap.add_argument("--out", default="data/relevance_eval_set.json")
+    ap.add_argument("--set", default=None, help="Also add each reviewed paper to this eval set")
     ap.add_argument("--seed", type=int, default=None, help="Random seed for sampling (unset = different sample each run)")
     args = ap.parse_args()
 
-    out_path = Path(args.out)
-    eval_set = load_eval_set(out_path)
-    already_reviewed = set(eval_set.keys())
+    already_reviewed = human_labelled(load_annotations(), args.labeller, "relevant")
+    run_id = f"build_relevance_eval_set-{args.labeller}-{now_ts()}"
 
     conn = connect(args.db)
     try:
@@ -121,9 +130,10 @@ def main() -> int:
     batch = stratified_sample(candidates, args.n, rng)
 
     print(f"{BLUE}eval-set:{RESET} reviewing {len(batch)} papers, "
-          f"{len(already_reviewed)} already done -> {out_path}\n")
+          f"{len(already_reviewed)} already labelled by {args.labeller!r}\n")
     print("Is this paper actually about AI safety / alignment / governance? y/n/s (skip)\n")
 
+    reviewed = 0
     for r in batch:
         pid, title, summary = r["id"], r["title"], r["summary"]
         print(f"{'-' * 70}\n{BLUE}{pid}{RESET}\n{title}\n")
@@ -134,10 +144,15 @@ def main() -> int:
         print()
         if ans is None:
             continue
-        eval_set[pid] = {"title": title, "relevant": ans}
-        save_eval_set(out_path, eval_set)
+        append_annotations([make_annotation(pid, "relevant", ans, kind="human",
+                                            labeller_id=args.labeller, run_id=run_id)])
+        reviewed += 1
+        if args.set:
+            add_to_set(args.set, pid, title, sampling_frame=SAMPLING_FRAME, stratum=stratum(r),
+                       description=f"Papers labelled by humans with build_relevance_eval_set.py ({args.set})")
 
-    print(f"{GREEN}eval-set:{RESET} wrote {out_path} ({len(eval_set)} papers reviewed total)")
+    print(f"{GREEN}eval-set:{RESET} labelled {reviewed} paper(s) -> evals/labels/annotations.jsonl"
+          + (f", added to set {args.set!r}" if args.set else "") + ". Commit evals/ to keep them.")
     return 0
 
 

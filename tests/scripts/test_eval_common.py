@@ -23,13 +23,14 @@ from _eval_common import (  # noqa: E402
     fmt_metric,
     fmt_tau,
     git_info,
-    load_eval_set_or_exit,
+    load_set_or_exit,
     metrics_dict,
     non_negative_int,
     outcome,
     prf1,
     truncate,
 )
+from _labels import gold_fields, make_annotation, make_set, resolve_set, save_set  # noqa: E402
 
 
 class TestPrf1:
@@ -65,16 +66,21 @@ def test_truncate():
     assert truncate(None, 5) == ""
 
 
-def test_load_eval_set_or_exit(tmp_path: Path):
+def test_load_set_or_exit(tmp_path: Path):
     with pytest.raises(SystemExit):
-        load_eval_set_or_exit(tmp_path / "missing.json", "builder.py")
+        load_set_or_exit(str(tmp_path / "missing.json"))
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"name": "bad"}')
+    with pytest.raises(SystemExit):
+        load_set_or_exit(str(bad))
     empty = tmp_path / "empty.json"
-    empty.write_text("{}")
+    save_set(make_set("empty", description="d", sampling_frame="f", aids=[]), empty)
     with pytest.raises(SystemExit):
-        load_eval_set_or_exit(empty, "builder.py")
+        load_set_or_exit(str(empty))
     ok = tmp_path / "ok.json"
-    ok.write_text('{"a": {"relevant": true}}')
-    assert load_eval_set_or_exit(ok, "builder.py") == {"a": {"relevant": True}}
+    s = make_set("ok", description="d", sampling_frame="f", aids=["https://arxiv.org/abs/1"])
+    save_set(s, ok)
+    assert load_set_or_exit(str(ok)) == (s, ok)
 
 
 @pytest.mark.parametrize(
@@ -177,12 +183,24 @@ def test_metrics_dict():
     }
 
 
+_AID = "https://arxiv.org/abs/2401.00001"
+
+
+def _gold() -> dict:
+    ann = make_annotation(_AID, "relevant", True, kind="llm", labeller_id="m", run_id="r")
+    return gold_fields([resolve_set([_AID], [ann], "relevant")])
+
+
 def _record(tmp_path: Path, **overrides) -> dict:
     eval_set = tmp_path / "eval.json"
-    eval_set.write_text('{"x": {"relevant": true}}')
+    save_set(make_set("t-v1", description="d", sampling_frame="f", aids=[_AID]), eval_set)
     kwargs = dict(
         eval_set_path=eval_set,
+        eval_set_name="t-v1",
         n_papers=1,
+        gold=_gold(),
+        prompt_sha="abc123",
+        predictions={_AID: {"relevant": True}},
         metrics={"relevance": metrics_dict(Counts(tp=1))},
         ci={"relevance": bootstrap_ci([Counts(tp=1)], n=10)},
         misclassified={"relevance": {"fp": [], "fn": []}},
@@ -201,10 +219,27 @@ class TestRunRecord:
         assert rec["ts"] == "2026-11-26T14:02:11Z"
         assert rec["script"] == "eval_llm_classify"
         assert rec["git"] == {"sha": "abc", "dirty": False}
-        assert set(rec["eval_set"]) == {"path", "sha256", "bytes", "n_papers"}
+        assert RUN_LOG_SCHEMA == 2
+        assert set(rec["eval_set"]) == {"name", "path", "sha256", "bytes", "n_papers"}
+        assert rec["eval_set"]["name"] == "t-v1"
+        assert rec["eval_set"]["path"] == str(tmp_path / "eval.json")  # outside the repo: kept as given
         assert rec["eval_set"]["n_papers"] == 1 and rec["eval_set"]["bytes"] > 0
         assert {"metrics", "ci", "misclassified"} <= set(rec)
         assert rec["model"] == "m" and rec["limit"] == 3
+
+    def test_records_gold_provenance_prompt_and_predictions(self, tmp_path: Path):
+        rec = _record(tmp_path)
+        assert rec["gold_policy"] == "prefer-human"
+        assert rec["gold_rubric_sha"] is None
+        assert rec["label_sources"]["relevant"]["llm-single"] == 1
+        assert rec["label_sources"]["relevant"]["contested"] == 0
+        assert len(rec["gold_sha"]["relevant"]) == 64
+        assert rec["prompt_sha"] == "abc123"
+        assert rec["predictions"] == {_AID: {"relevant": True}}
+
+    def test_incomplete_gold_is_rejected(self, tmp_path: Path):
+        with pytest.raises(ValueError, match="gold"):
+            _record(tmp_path, gold={"gold_policy": "prefer-human"})
 
     def test_json_round_trip(self, tmp_path: Path):
         rec = _record(tmp_path)
@@ -213,6 +248,8 @@ class TestRunRecord:
     def test_extra_cannot_overwrite_core_fields(self, tmp_path: Path):
         with pytest.raises(ValueError):
             _record(tmp_path, extra={"metrics": {}})
+        with pytest.raises(ValueError):
+            _record(tmp_path, extra={"prompt_sha": "x"})
 
     def test_append_writes_one_line_per_run(self, tmp_path: Path):
         log = tmp_path / "nested" / "eval_runs.jsonl"
@@ -285,3 +322,13 @@ def test_non_negative_int():
     assert non_negative_int("200") == 200
     with pytest.raises(argparse.ArgumentTypeError):
         non_negative_int("-1")
+
+
+def test_run_record_set_path_is_repo_relative():
+    from _labels import set_path
+    rec = build_run_record(
+        "eval_filter", eval_set_path=set_path("relevance-v1"), eval_set_name="relevance-v1", n_papers=0,
+        gold=_gold(), prompt_sha=None, predictions={}, metrics={}, ci=None, misclassified={},
+        git={"sha": None, "dirty": None},
+    )
+    assert rec["eval_set"]["path"] == "evals/sets/relevance-v1.json"
