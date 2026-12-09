@@ -2,10 +2,12 @@
 
 The committed label store for the offline evals (`scripts/eval_llm_classify.py`, `scripts/eval_filter.py`). It is kept apart from the git-ignored `data/` so labels can't be lost, and it records **who or what produced every label**.
 
-There are two kinds of file:
+It holds:
 
 - **Sets** (`sets/<name>.json`) say *which papers* to score.
 - **Annotations** (`labels/annotations.jsonl`) say *what someone judged* about a paper.
+- **The rubric** (`rubric.md`) says what "relevant" and each tag mean.
+- **Judge run records** (`labels/runs.jsonl`) say how each judge run was made and paid for.
 
 A paper's label lives only in the annotations. So one paper can carry several judgments (two judge samples, a human review), and sets that share a paper share its labels.
 
@@ -41,7 +43,7 @@ Its version, `rubric_sha`, is the first 12 hex characters of a sha256 over the f
 |---|---|---|
 | `llm-v1` | 50 | The LLM classifier, on relevance and tags. Legacy labels. |
 | `relevance-v1` | 30 | The stage-2 centroid filter, on relevance. Legacy labels. |
-| `canary` | 14 | The judge itself. Unambiguous papers whose expected answer is the stratum (`clear-safety` / `clear-unrelated`), not an annotation. `judge_report.py` requires 100%. Built by `scripts/make_canary_set.py`. |
+| `canary` | 14 | The judge itself. Unambiguous papers whose expected answer is the stratum (`clear-safety` / `clear-unrelated`), not an annotation. `judge_report.py` requires 100% and exits 2 on a miss. Built by `scripts/make_canary_set.py`. |
 
 ## Annotations: `labels/annotations.jsonl`
 
@@ -115,7 +117,7 @@ The gold label's **source** is one of `human`, `llm-consensus` (two or more agre
 gold (relevant, prefer-human): 0 human, 50 legacy, 0 contested
 ```
 
-The run log records these counts, plus the judges behind the gold (`gold_judges`: labeller id and rubric_sha per task), so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy, and the eval scripts say so, e.g. `metrics below are agreement with judge claude-opus-5-5 under rubric c4b2a0689d20, not accuracy`.
+The run log records these counts, plus the judges behind the gold (`gold_judges`: labeller id and rubric_sha per task), so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy, and the eval scripts say so, e.g. `metrics below are agreement with judge claude-opus-5-5 under rubric be961369b4bb, not accuracy`.
 
 ## Adding human labels
 

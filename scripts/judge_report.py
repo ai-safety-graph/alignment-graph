@@ -15,6 +15,9 @@ Sections:
    paper's stratum. It must be 100%.
 4. How often the judge flags papers as borderline.
 
+Exits 2 if any judged canary paper misses its stratum, so a canary
+failure can gate a script; 1 if this judge version has no annotations.
+
 By default the report covers judgments by the current judge version
 (JUDGE_MODEL, current judge prompt_sha and rubric_sha). Pass --prompt-sha
 or --rubric-sha to look at an older version, and --set to restrict to
@@ -22,7 +25,7 @@ some eval sets' papers.
 
 Usage:
     python scripts/judge_report.py
-    python scripts/judge_report.py --set llm-v1 --rubric-sha c4b2a0689d20
+    python scripts/judge_report.py --set llm-v1 --rubric-sha be961369b4bb
 """
 from __future__ import annotations
 
@@ -212,8 +215,8 @@ def main() -> int:
 
     annotations = load_annotations()
     keep = {aid for name in args.sets for aid in load_set(name)["aids"]} if args.sets else None
-    judge = [a for a in annotations if is_judge(a, args.labeller_id, psha, rsha)
-             and (keep is None or a["aid"] in keep)]
+    version = [a for a in annotations if is_judge(a, args.labeller_id, psha, rsha)]
+    judge = [a for a in version if keep is None or a["aid"] in keep]
     print(f"{BLUE}judge report:{RESET} {args.labeller_id} prompt_sha={psha or 'any'} rubric_sha={rsha or 'any'}"
           + (f", sets {', '.join(args.sets)}" if args.sets else ""))
     if not judge:
@@ -261,15 +264,17 @@ def main() -> int:
         shown = ", ".join(f"{'+' if jt[p] else '-'}{p}" for p in diff)
         print(f"    tags  {_short(aid)}  judge vs legacy: {shown}")
 
-    print(f"\n{BLUE}3. Canary{RESET}")
+    print(f"\n{BLUE}3. Canary{RESET} (always the whole set, whatever --set says)")
+    canary_ok = True
     if (SETS_DIR / "canary.json").exists():
-        cr = check_canary(judge_index, load_set("canary"))
+        cr = check_canary(index_annotations(version), load_set("canary"))
+        canary_ok = not cr.misses
         colour = GREEN if cr.n and cr.passed == cr.n else YELLOW
         print(f"  {colour}{cr.passed}/{cr.n} as expected{RESET}"
               + (f", {len(cr.unjudged)} not judged by this version" if cr.unjudged else ""))
         for aid, stratum, said in cr.misses:
             print(f"    MISS  {_short(aid)}  expected {stratum}, judge: {said}  {titles.get(aid, '')}")
-            _print_rationales(judge_index, aid)
+            _print_rationales(index_annotations(version), aid)
     else:
         print("  no evals/sets/canary.json")
 
@@ -278,6 +283,9 @@ def main() -> int:
     print(f"\n{BLUE}4. Borderline{RESET}")
     print(f"  {len(border)}/{n_rel} judgments ({_pct(len(border) / n_rel)}) flagged borderline, "
           f"on {len(border_papers)} papers")
+    if not canary_ok:
+        print(f"\n{YELLOW}judge report:{RESET} canary misses: the judge or the rubric needs a look (exit 2).")
+        return 2
     return 0
 
 

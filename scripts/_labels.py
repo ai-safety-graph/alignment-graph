@@ -375,7 +375,7 @@ class ResolvedSet:
 
     def judge_note(self) -> str | None:
         """How to read metrics against this gold, e.g. `agreement with judge
-        claude-opus-5-5 under rubric c4b2a0689d20, not accuracy`. None when
+        claude-opus-5-5 under rubric be961369b4bb, not accuracy`. None when
         every gold label is human."""
         judges = self.judges()
         if not judges:
