@@ -22,7 +22,7 @@ It is **not** relevant just because it is about AI or ML. Most ML papers improve
    - the system's risks, failures, fairness or human oversight;
    - who controls or can contest the system: participatory design, accountability, recourse, or affected communities' say over the deployment.
    A study that only measures whether a deployment works (accuracy, efficiency, cost savings) is applied AI and not relevant.
-4. **Attacks count.** Work that attacks a model's safety measures is relevant, because it measures how those measures fail. Examples: jailbreaks, prompt injection, poisoning, extraction, attacks that remove a watermark from AI output.
+4. **Attacks on AI systems count.** Work that attacks or defends a machine-learning model as a system is relevant, whatever the model or modality, because it shows how AI systems can be made to fail or misbehave. Examples: jailbreaks and prompt injection against safety measures; adversarial examples and evasion; data poisoning and backdoors; model or data extraction; attacks that remove a watermark from AI output. This is the adversarial robustness and security tag. Using ML as a tool for conventional cybersecurity (for example malware detection or intrusion detection) is not, by itself, an attack on an AI system.
 5. **The main contribution decides.** A paper whose main contribution is out of scope is not relevant because of a short safety discussion, a "broader impact" paragraph or one safety experiment among many.
 
 ### 1.2 Grey-zone rulings
