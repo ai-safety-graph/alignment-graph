@@ -1,0 +1,77 @@
+# Eval labels
+
+The committed label store for the offline evals (`scripts/eval_llm_classify.py`, `scripts/eval_filter.py`). It is kept apart from the git-ignored `data/` so labels can't be lost, and it records **who or what produced every label**.
+
+There are two kinds of file:
+
+- **Sets** (`sets/<name>.json`) say *which papers* to score.
+- **Annotations** (`labels/annotations.jsonl`) say *what someone judged* about a paper.
+
+A paper's label lives only in the annotations. So one paper can carry several judgments (two judge samples, a human review), and sets that share a paper share its labels.
+
+## Sets: `sets/<name>.json`
+
+```json
+{
+  "name": "llm-v1",
+  "description": "What the set is for and where it came from",
+  "sampling_frame": "Which papers it was drawn from, and how",
+  "created": "2026-09-21T16:53:59Z",
+  "aids": ["https://arxiv.org/abs/…", "…"],
+  "strata": {"https://arxiv.org/abs/…": "<stratum>"},
+  "titles": {"https://arxiv.org/abs/…": "<title, for display only>"}
+}
+```
+
+`aids` are canonical arXiv abs URLs, the same as `papers.id`. `strata` may be empty when the sampling didn't record them. Sets answer different questions, so never pool two sets into one metric.
+
+| Set | Papers | Scores |
+|---|---|---|
+| `llm-v1` | 50 | The LLM classifier, on relevance and tags. Legacy labels. |
+| `relevance-v1` | 30 | The stage-2 centroid filter, on relevance. Legacy labels. |
+
+## Annotations: `labels/annotations.jsonl`
+
+The file is append-only, with one judgment per line. Never edit or delete a line. If a judgment changes, append a new one: a human's latest judgment replaces their earlier one.
+
+```json
+{"aid": "https://arxiv.org/abs/…", "task": "relevant", "value": true,
+ "labeller": {"kind": "llm", "id": "claude-opus-5-5", "prompt_sha": "…", "rubric_sha": "…", "run_id": "…"},
+ "rationale": "…", "borderline": false, "ts": "2026-12-08T12:00:00Z"}
+```
+
+- **`task`** is either `relevant` or `tags`:
+  - For `relevant`, `value` is `true` or `false`.
+  - For `tags`, `value` maps each taxonomy phrase the labeller **reviewed** to `true` or `false`. A phrase left out was not reviewed, and is not scored.
+- **`labeller.kind`** is `llm` or `human`:
+  - For an LLM judge, `id` is the model ID.
+  - For a human, `id` is a handle.
+- **`prompt_sha` and `rubric_sha`** record which judge prompt and which version of `evals/rubric.md` produced the label (`null` if unknown).
+- **`run_id`** groups the annotations of one labelling run or session.
+- **`"legacy": true`** marks the 80 labels migrated from the old `data/*_eval_set.json` files by `scripts/migrate_eval_sets.py`. Claude made them, but nothing recorded the model, prompt or rubric (`labeller.id` is `claude-unrecorded`). They are **not** human labels.
+
+## Gold policy
+
+`scripts/_labels.py` (`resolve_gold`, `resolve_set`) turns a paper's annotations into one gold label, using the policy chosen with `--gold-policy`:
+
+| Policy | Gold label |
+|---|---|
+| `prefer-human` (default) | The human majority if any human labelled the paper, otherwise the LLM consensus |
+| `human-only` | The human majority. Papers with no human label are unlabeled. |
+| `llm-only` | The LLM consensus, ignoring humans |
+
+How a consensus is reached:
+
+- **LLM judges must agree unanimously.** Humans decide by strict majority, and a tie counts as a disagreement.
+- **A disagreement makes the paper `contested`.** Contested papers are left out of scoring and counted in the eval header.
+- **Tags are resolved one phrase at a time.** A phrase the labellers disagree on is left out, but the rest of the paper is still scored.
+- **Recorded LLM judges outrank legacy labels.** Legacy labels are used only when no recorded judge has labelled the paper, so a judge that disagrees with a legacy label doesn't make the paper contested.
+- **`rubric_sha` can restrict the LLM pool.** If a `rubric_sha` is given, only LLM annotations made under that rubric count, which excludes the legacy labels.
+
+The gold label's **source** is one of `human`, `llm-consensus` (two or more agreeing LLM annotations), `llm-single` or `legacy`. Each eval prints the count of each source, for example:
+
+```
+gold (relevant, prefer-human): 0 human, 50 legacy, 0 contested
+```
+
+The run log records these counts, so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy.
