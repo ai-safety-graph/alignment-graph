@@ -292,6 +292,14 @@ def resolve_gold(
 
     if tier == "human":
         humans = humans if policy != "llm-only" else []
+        if task == "tags":
+            # A human's tags count only while their own latest relevance
+            # call is still "relevant": tags given before they changed their
+            # mind to "not relevant" are stale.
+            rel_humans = _latest_per_human([a for a in index.get((aid, "relevant"), [])
+                                            if a["labeller"]["kind"] == "human"])
+            still_relevant = {a["labeller"]["id"] for a in rel_humans if a["value"] is True}
+            humans = [a for a in humans if a["labeller"]["id"] in still_relevant]
         return _resolve_pool(humans, task, "human", "majority") if humans else None
     if tier is not None:
         if policy == "human-only":
@@ -523,8 +531,10 @@ def human_labelled(annotations: list[dict], labeller_id: str, task: str) -> set[
 def human_done_for_llm_set(annotations: list[dict], labeller_id: str) -> set[str]:
     """Aids this human has fully labelled for the LLM classifier: their
     latest relevance call is "not relevant" (no tags to give), or they have
-    given tags. A paper they only judged for relevance, e.g. in
-    build_relevance_eval_set.py, is not done: it still needs tags."""
+    given tags. A paper they only judged for relevance (in
+    build_relevance_eval_set.py, or by skipping every tag phrase) is not
+    done: it still needs tags, so it is offered again. Answering its
+    relevance again just appends a newer judgment, and the latest wins."""
     mine = [a for a in annotations if a["labeller"]["kind"] == "human" and a["labeller"]["id"] == labeller_id]
     latest_rel: dict[str, dict] = {}
     for a in sorted((a for a in mine if a["task"] == "relevant"), key=lambda a: parse_ts(a["ts"])):

@@ -345,6 +345,22 @@ class TestTagsFollowRelevance:
             resolve_gold([], A, "tags", tier="robot")
 
 
+class TestStaleHumanTags:
+    def test_tags_of_a_human_who_changed_to_not_relevant_are_dropped(self):
+        def h(v, task, who, day):
+            return human(v, task, who=who, ts=f"2026-12-0{day}T00:00:00Z")
+        anns = [h(True, "relevant", "alice", 1), h({"x": True}, "tags", "alice", 1),
+                h(False, "relevant", "alice", 2),
+                h(True, "relevant", "bob", 1), h({"x": False}, "tags", "bob", 1),
+                h(True, "relevant", "carol", 1), h({"x": True}, "tags", "carol", 1)]
+        rel = resolve_set([A], anns, "relevant")
+        assert rel.gold[A].value is True  # bob and carol outvote alice
+        g = resolve_tag_set(rel, anns).gold[A]
+        # Without the fix alice's stale {x: True} makes it 2-1 for True.
+        assert g.n_annotations == 2
+        assert g.contested_tags == ("x",)  # bob vs carol: a genuine tie
+
+
 class TestRestrict:
     def test_restricted_set_describes_only_the_scored_papers(self):
         anns = [legacy(True), legacy(False, aid=B)]
