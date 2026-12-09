@@ -9,6 +9,18 @@ There are two kinds of file:
 
 A paper's label lives only in the annotations. So one paper can carry several judgments (two judge samples, a human review), and sets that share a paper share its labels.
 
+## Rubric: `rubric.md`
+
+`rubric.md` is the written definition of "AI-safety relevant" and of each topic tag. Human labellers and the LLM judge both work from it:
+- general rules (contribution over keywords, training methods, deployment studies);
+- rulings for the known grey zones (watermarking, generative-media safety, meta papers, safe RL, abstention);
+- the meaning of `borderline`;
+- one section per taxonomy tag.
+
+Its version, `rubric_sha`, is the first 12 hex characters of a sha256 over the file (`_labels.rubric_sha()`). Every judge annotation records the version it was made under, and `--rubric-sha` on the eval scripts restricts gold to one version. Any edit, even whitespace, starts a new version, so change the rubric deliberately and in its own commit.
+
+`tests/scripts/test_rubric.py` checks that the tag sections match `TAXONOMY` in `src/aisafety_pipeline/taxonomy.py`. The classifier's own prompt (`llm_classify.py`) is not generated from the rubric. Aligning the two is a prompt change, measured like any other.
+
 ## Sets: `sets/<name>.json`
 
 ```json
