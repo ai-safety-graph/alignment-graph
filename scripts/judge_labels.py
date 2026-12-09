@@ -114,9 +114,10 @@ CACHE_WRITE_FACTOR = 1.25
 BATCH_DISCOUNT = 0.5
 
 # Offline estimate only: characters per token, and output tokens per call
-# (thinking at medium effort plus the JSON). Calibrate against a real run.
+# (thinking at medium effort plus the JSON). Calibrated 2026-12-09: about 200
+# per call on 6 calls (judge-20261209T232206Z-9335ac); 300 leaves a margin.
 CHARS_PER_TOKEN = 3.5
-ASSUMED_OUTPUT_TOKENS = 1200
+ASSUMED_OUTPUT_TOKENS = 300
 
 
 def judge_prompt_sha(model: str = JUDGE_MODEL, effort: str = JUDGE_EFFORT) -> str:
