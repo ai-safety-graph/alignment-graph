@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""
+Validate the Claude judge (scripts/judge_labels.py) without human labels,
+from what is already in the label store. No API calls and no DB access.
+
+Sections:
+1. Self-agreement: how often the judge's two samples of one paper disagree
+   on relevance (flip rate), Cohen's kappa between sample 1 and sample 2,
+   and how often their tags differ when both say relevant.
+2. Agreement with the legacy labels (the 80 pre-provenance labels):
+   relevance agreement, then every disagreement listed with the paper
+   title and the judge's rationales, for you to read; then tag agreement
+   on papers both call relevant.
+3. Canary (evals/sets/canary.json): the judge's verdict against each
+   paper's stratum. It must be 100%.
+4. How often the judge flags papers as borderline.
+
+Exits 2 if any judged canary paper misses its stratum, so a canary
+failure can gate a script; 1 if this judge version has no annotations.
+
+By default the report covers judgments by the current judge version
+(JUDGE_MODEL, current judge prompt_sha and rubric_sha). Pass --prompt-sha
+or --rubric-sha to look at an older version, and --set to restrict to
+some eval sets' papers.
+
+Usage:
+    python scripts/judge_report.py
+    python scripts/judge_report.py --set llm-v1 --rubric-sha be961369b4bb
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import textwrap
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from _eval_common import BLUE, GREEN, RESET, YELLOW, cohen_kappa  # noqa: E402
+from _labels import (  # noqa: E402
+    SETS_DIR,
+    index_annotations,
+    is_legacy,
+    load_annotations,
+    load_set,
+    resolve_gold,
+    rubric_sha,
+)
+from judge_labels import JUDGE_MODEL, judge_prompt_sha  # noqa: E402
+
+CANARY_EXPECTED = {"clear-safety": True, "clear-unrelated": False}
+
+
+def is_judge(a: dict, labeller_id: str, prompt_sha: str | None, rubric_sha_: str | None) -> bool:
+    lab = a["labeller"]
+    return (lab["kind"] == "llm" and not is_legacy(a) and lab["id"] == labeller_id
+            and (prompt_sha is None or lab.get("prompt_sha") == prompt_sha)
+            and (rubric_sha_ is None or lab.get("rubric_sha") == rubric_sha_))
+
+
+def sample_pairs(judge_anns: list[dict], task: str) -> dict[str, tuple[dict, dict]]:
+    """aid -> (sample 1, sample 2) for each paper with at least two
+    annotations of `task` in one run, in file order. With several runs,
+    the latest run with two samples wins."""
+    by_run: dict[tuple[str, str], list[dict]] = {}
+    for a in judge_anns:
+        if a["task"] == task:
+            by_run.setdefault((a["aid"], a["labeller"]["run_id"]), []).append(a)
+    out: dict[str, tuple[dict, dict]] = {}
+    for (aid, _run), anns in by_run.items():
+        if len(anns) >= 2:
+            out[aid] = (anns[0], anns[1])
+    return out
+
+
+@dataclass
+class SelfAgreement:
+    n_papers: int
+    flips: list[str]
+    kappa: float | None
+    n_tag_papers: int = 0
+    tag_phrase_flips: int = 0
+    tag_phrases: int = 0
+    tag_papers_differing: list[str] = field(default_factory=list)
+
+    @property
+    def flip_rate(self) -> float | None:
+        return len(self.flips) / self.n_papers if self.n_papers else None
+
+
+def self_agreement(judge_anns: list[dict]) -> SelfAgreement:
+    rel = sample_pairs(judge_anns, "relevant")
+    pairs = {aid: (a["value"], b["value"]) for aid, (a, b) in rel.items()}
+    out = SelfAgreement(len(pairs), sorted(aid for aid, (a, b) in pairs.items() if a != b),
+                        cohen_kappa(list(pairs.values())))
+    for aid, (ta, tb) in sample_pairs(judge_anns, "tags").items():
+        if pairs.get(aid) != (True, True):
+            continue
+        out.n_tag_papers += 1
+        phrases = set(ta["value"]) | set(tb["value"])
+        diff = [p for p in phrases if ta["value"].get(p) != tb["value"].get(p)]
+        out.tag_phrases += len(phrases)
+        out.tag_phrase_flips += len(diff)
+        if diff:
+            out.tag_papers_differing.append(aid)
+    return out
+
+
+@dataclass
+class LegacyComparison:
+    n_compared: int = 0
+    n_agree: int = 0
+    judge_contested: list[str] = field(default_factory=list)
+    disagreements: list[tuple[str, bool, bool]] = field(default_factory=list)  # aid, legacy, judge
+    tag_phrases: int = 0
+    tag_agree: int = 0
+    tag_diffs: dict[str, list[str]] = field(default_factory=dict)  # aid -> differing phrases
+
+
+def compare_with_legacy(index: dict, aids: list[str]) -> LegacyComparison:
+    """Judge gold (tier llm) against legacy gold (tier legacy), per paper.
+    `index` must hold only the judge's annotations plus the legacy ones."""
+    out = LegacyComparison()
+    for aid in aids:
+        legacy = resolve_gold(index, aid, "relevant", "llm-only", tier="legacy")
+        judge = resolve_gold(index, aid, "relevant", "llm-only", tier="llm")
+        if legacy is None or legacy.contested or judge is None:
+            continue
+        if judge.contested:
+            out.judge_contested.append(aid)
+            continue
+        out.n_compared += 1
+        if judge.value == legacy.value:
+            out.n_agree += 1
+        else:
+            out.disagreements.append((aid, legacy.value, judge.value))
+            continue
+        if judge.value is not True:
+            continue
+        lt = resolve_gold(index, aid, "tags", "llm-only", tier="legacy")
+        jt = resolve_gold(index, aid, "tags", "llm-only", tier="llm")
+        if lt is None or jt is None or lt.contested or jt.contested:
+            continue
+        shared = set(lt.value) & set(jt.value)
+        diff = sorted(p for p in shared if lt.value[p] != jt.value[p])
+        out.tag_phrases += len(shared)
+        out.tag_agree += len(shared) - len(diff)
+        if diff:
+            out.tag_diffs[aid] = diff
+    return out
+
+
+@dataclass
+class CanaryResult:
+    n: int = 0
+    passed: int = 0
+    misses: list[tuple[str, str, str]] = field(default_factory=list)  # aid, stratum, what the judge said
+    unjudged: list[str] = field(default_factory=list)
+
+
+def check_canary(index: dict, canary: dict) -> CanaryResult:
+    out = CanaryResult()
+    for aid in canary["aids"]:
+        expected = CANARY_EXPECTED[canary["strata"][aid]]
+        g = resolve_gold(index, aid, "relevant", "llm-only", tier="llm")
+        if g is None:
+            out.unjudged.append(aid)
+            continue
+        out.n += 1
+        if not g.contested and g.value == expected:
+            out.passed += 1
+        else:
+            said = "contested (samples disagree)" if g.contested else ("relevant" if g.value else "not relevant")
+            out.misses.append((aid, canary["strata"][aid], said))
+    return out
+
+
+# --- printing --------------------------------------------------------------------
+
+
+def _pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{100 * x:.1f}%"
+
+
+def _short(aid: str) -> str:
+    return aid.rsplit("/abs/", 1)[-1]
+
+
+def _print_rationales(judge_index: dict, aid: str) -> None:
+    for a in judge_index.get((aid, "relevant"), []):
+        verdict = "relevant" if a["value"] else "not relevant"
+        flag = ", borderline" if a["borderline"] else ""
+        body = textwrap.fill(a["rationale"], width=100, initial_indent="        ", subsequent_indent="        ")
+        print(f"      judge ({verdict}{flag}):\n{body}")
+
+
+def all_titles() -> dict[str, str]:
+    titles: dict[str, str] = {}
+    for path in sorted(SETS_DIR.glob("*.json")):
+        titles.update(load_set(str(path))["titles"])
+    return titles
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--labeller-id", default=JUDGE_MODEL)
+    ap.add_argument("--prompt-sha", default=judge_prompt_sha(), help="Judge prompt version ('any' for all)")
+    ap.add_argument("--rubric-sha", default=rubric_sha(), help="Rubric version ('any' for all)")
+    ap.add_argument("--set", action="append", dest="sets", metavar="NAME",
+                    help="Only papers in these eval sets (repeatable; default: every paper the judge labelled)")
+    args = ap.parse_args()
+    psha = None if args.prompt_sha == "any" else args.prompt_sha
+    rsha = None if args.rubric_sha == "any" else args.rubric_sha
+
+    annotations = load_annotations()
+    keep = {aid for name in args.sets for aid in load_set(name)["aids"]} if args.sets else None
+    version = [a for a in annotations if is_judge(a, args.labeller_id, psha, rsha)]
+    judge = [a for a in version if keep is None or a["aid"] in keep]
+    print(f"{BLUE}judge report:{RESET} {args.labeller_id} prompt_sha={psha or 'any'} rubric_sha={rsha or 'any'}"
+          + (f", sets {', '.join(args.sets)}" if args.sets else ""))
+    if not judge:
+        print(f"{YELLOW}judge report:{RESET} no annotations from this judge version.")
+        return 1
+    titles = all_titles()
+    judge_index = index_annotations(judge)
+    judged = list(dict.fromkeys(a["aid"] for a in judge if a["task"] == "relevant"))
+    n_rel = len([a for a in judge if a["task"] == "relevant"])
+    print(f"  {len(judged)} papers, {n_rel} relevance judgments\n")
+
+    sa = self_agreement(judge)
+    print(f"{BLUE}1. Self-agreement{RESET} (sample 1 vs sample 2, same run)")
+    kappa = "undefined" if sa.kappa is None else f"{sa.kappa:.3f}"
+    print(f"  relevance: {sa.n_papers} papers, flip rate {_pct(sa.flip_rate)} ({len(sa.flips)}), kappa {kappa}")
+    if sa.n_tag_papers:
+        print(f"  tags (both samples relevant): {sa.n_tag_papers} papers, "
+              f"{len(sa.tag_papers_differing)} with differing tags, "
+              f"phrase flip rate {_pct(sa.tag_phrase_flips / sa.tag_phrases if sa.tag_phrases else None)}")
+    for aid in sa.flips:
+        print(f"    flip  {_short(aid)}  {titles.get(aid, '')[:90]}")
+
+    legacy_index = index_annotations(judge + [a for a in annotations if is_legacy(a)])
+    lc = compare_with_legacy(legacy_index, judged)
+    print(f"\n{BLUE}2. Agreement with the legacy labels{RESET} (claude-unrecorded; not human labels)")
+    agree = lc.n_agree / lc.n_compared if lc.n_compared else None
+    print(f"  relevance: {lc.n_agree}/{lc.n_compared} agree ({_pct(agree)}); "
+          f"{len(lc.judge_contested)} more where the judge's samples disagree")
+    if lc.tag_phrases:
+        print(f"  tags (both relevant): {lc.tag_agree}/{lc.tag_phrases} phrase decisions agree "
+              f"({_pct(lc.tag_agree / lc.tag_phrases)}), {len(lc.tag_diffs)} papers differ")
+    if lc.disagreements:
+        print("  Disagreements (read the rationales: is the judge's call plausible under the rubric?):")
+        for aid, legacy_v, _judge_v in lc.disagreements:
+            print(f"    {_short(aid)}  legacy={'relevant' if legacy_v else 'not relevant'}  {titles.get(aid, '')}")
+            _print_rationales(judge_index, aid)
+    if lc.judge_contested:
+        print("  Judge samples disagree (paper contested; legacy label shown):")
+        for aid in lc.judge_contested:
+            legacy = resolve_gold(legacy_index, aid, "relevant", "llm-only", tier="legacy")
+            print(f"    {_short(aid)}  legacy={'relevant' if legacy.value else 'not relevant'}  {titles.get(aid, '')}")
+            _print_rationales(judge_index, aid)
+    for aid, diff in lc.tag_diffs.items():
+        jt = resolve_gold(legacy_index, aid, "tags", "llm-only", tier="llm").value
+        shown = ", ".join(f"{'+' if jt[p] else '-'}{p}" for p in diff)
+        print(f"    tags  {_short(aid)}  judge vs legacy: {shown}")
+
+    print(f"\n{BLUE}3. Canary{RESET} (always the whole set, whatever --set says)")
+    canary_ok = True
+    if (SETS_DIR / "canary.json").exists():
+        cr = check_canary(index_annotations(version), load_set("canary"))
+        canary_ok = not cr.misses
+        colour = GREEN if cr.n and cr.passed == cr.n else YELLOW
+        print(f"  {colour}{cr.passed}/{cr.n} as expected{RESET}"
+              + (f", {len(cr.unjudged)} not judged by this version" if cr.unjudged else ""))
+        for aid, stratum, said in cr.misses:
+            print(f"    MISS  {_short(aid)}  expected {stratum}, judge: {said}  {titles.get(aid, '')}")
+            _print_rationales(index_annotations(version), aid)
+    else:
+        print("  no evals/sets/canary.json")
+
+    border = [a for a in judge if a["task"] == "relevant" and a["borderline"]]
+    border_papers = {a["aid"] for a in border}
+    print(f"\n{BLUE}4. Borderline{RESET}")
+    print(f"  {len(border)}/{n_rel} judgments ({_pct(len(border) / n_rel)}) flagged borderline, "
+          f"on {len(border_papers)} papers")
+    if not canary_ok:
+        print(f"\n{YELLOW}judge report:{RESET} canary misses: the judge or the rubric needs a look (exit 2).")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

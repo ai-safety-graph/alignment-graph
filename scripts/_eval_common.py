@@ -101,6 +101,22 @@ def bootstrap_ci(per_item: list[Counts], n: int = 1000, seed: int = 0, alpha: fl
     return out
 
 
+def cohen_kappa(pairs: list[tuple[bool, bool]]) -> float | None:
+    """Cohen's kappa between two raters' binary labels, given as
+    (rater 1, rater 2) pairs. None when it is undefined: no pairs, or both
+    raters always give the same single label (expected agreement 1)."""
+    n = len(pairs)
+    if not n:
+        return None
+    observed = sum(a == b for a, b in pairs) / n
+    p1 = sum(a for a, _ in pairs) / n
+    p2 = sum(b for _, b in pairs) / n
+    expected = p1 * p2 + (1 - p1) * (1 - p2)
+    if expected == 1:
+        return None
+    return (observed - expected) / (1 - expected)
+
+
 def fmt_metric(name: str, value: float, ci: dict | None) -> str:
     """`precision=0.619 [0.42, 0.82]`, or without brackets if no CI."""
     if ci is None:

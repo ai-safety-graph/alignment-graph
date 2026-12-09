@@ -139,6 +139,9 @@ def main() -> int:
     tag_gold = resolve_tag_set(rel_gold, annotations, rubric_sha=args.rubric_sha)
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {rel_gold.header()}")
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {tag_gold.header()}")
+    for task, rs in (("relevance", rel_gold), ("tag", tag_gold)):
+        if rs.judge_note():
+            print(f"{BLUE}eval:{RESET} {task} metrics below are {rs.judge_note()}")
 
     # A paper is scored only if its relevance has a gold label. Its tags are
     # scored over the phrases its tag gold reviewed: none if its relevance

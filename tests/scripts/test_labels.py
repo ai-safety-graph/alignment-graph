@@ -220,7 +220,10 @@ class TestCommittedStore:
         for path in sorted(sets_dir.glob("*.json")):
             s = load_set(str(path))
             rs = resolve_set(s["aids"], anns, "relevant")
-            assert not rs.unlabeled, f"{path.name}: papers without a relevance label: {rs.unlabeled[:3]}"
+            # A new set (canary, Session C's sets) is committed before the
+            # judge labels it; the legacy sets must stay fully labelled.
+            if s["name"] in ("llm-v1", "relevance-v1"):
+                assert not rs.unlabeled, f"{path.name}: papers without a relevance label: {rs.unlabeled[:3]}"
 
     def test_legacy_sets_have_the_migrated_counts(self):
         assert len(load_set("llm-v1")["aids"]) == 50
@@ -386,3 +389,25 @@ class TestHumanDoneForLlmSet:
 
     def test_other_labellers_do_not_count(self):
         assert human_done_for_llm_set([human(False, who="bob")], "alice") == set()
+
+
+# --- judge provenance in gold (Session B) ------------------------------------------
+
+
+def test_gold_records_its_labellers_and_judge_note():
+    anns = [llm(True, rubric="rubA"), llm(True, rubric="rubA", run="r2"),
+            llm(True, aid=B, labeller_id="claude-unrecorded", rubric=None, legacy=True)]
+    rs = resolve_set([A, B], anns, "relevant")
+    assert rs.gold[A].labellers == (("claude-opus-5-5", "rubA"),)
+    assert rs.judges() == [("claude-opus-5-5", "rubA"), ("claude-unrecorded", None)]
+    note = rs.judge_note()
+    assert note.startswith("agreement with judge claude-opus-5-5 under rubric rubA, claude-unrecorded")
+    assert "not accuracy" in note
+    assert gold_fields([rs])["gold_judges"] == {"relevant": [["claude-opus-5-5", "rubA"],
+                                                             ["claude-unrecorded", None]]}
+
+
+def test_judge_note_is_none_for_all_human_gold():
+    h = make_annotation(A, "relevant", True, kind="human", labeller_id="savva", run_id="s1")
+    rs = resolve_set([A], [h, llm(False)], "relevant")
+    assert rs.judges() == [] and rs.judge_note() is None

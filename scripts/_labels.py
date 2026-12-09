@@ -195,6 +195,9 @@ class Gold:
     source: str
     n_annotations: int
     contested_tags: tuple[str, ...] = ()
+    # (labeller id, rubric_sha) of the annotations the gold came from, so an
+    # eval can say whose judgment it measured agreement with.
+    labellers: tuple[tuple[str, str | None], ...] = ()
 
     @property
     def contested(self) -> bool:
@@ -222,12 +225,18 @@ def _combine(values: list, rule: str) -> tuple[bool, object]:
     return False, None
 
 
+def _labellers(pool: list[dict]) -> tuple[tuple[str, str | None], ...]:
+    return tuple(sorted({(a["labeller"]["id"], a["labeller"].get("rubric_sha")) for a in pool},
+                        key=lambda x: (x[0], x[1] or "")))
+
+
 def _resolve_pool(pool: list[dict], task: str, source: str, rule: str) -> Gold:
+    who = _labellers(pool)
     if task == "relevant":
         agreed, value = _combine([a["value"] for a in pool], rule)
         if not agreed:
-            return Gold(None, CONTESTED, len(pool))
-        return Gold(value, source, len(pool))
+            return Gold(None, CONTESTED, len(pool), labellers=who)
+        return Gold(value, source, len(pool), labellers=who)
 
     phrases = sorted({p for a in pool for p in a["value"]})
     resolved: dict[str, bool] = {}
@@ -238,7 +247,7 @@ def _resolve_pool(pool: list[dict], task: str, source: str, rule: str) -> Gold:
             resolved[phrase] = value
         else:
             contested.append(phrase)
-    return Gold(resolved, source, len(pool), tuple(contested))
+    return Gold(resolved, source, len(pool), tuple(contested), labellers=who)
 
 
 def _llm_gold(llms: list[dict], task: str) -> Gold | None:
@@ -358,6 +367,24 @@ class ResolvedSet:
             counts["not-relevant"] = len(self.not_relevant)
         return counts
 
+    def judges(self) -> list[tuple[str, str | None]]:
+        """The LLM labellers (id, rubric_sha) behind the scorable gold,
+        legacy included. Empty when every gold label is human."""
+        out = {who for g in self.gold.values() if g.source != "human" for who in g.labellers}
+        return sorted(out, key=lambda x: (x[0], x[1] or ""))
+
+    def judge_note(self) -> str | None:
+        """How to read metrics against this gold, e.g. `agreement with judge
+        claude-opus-5-5 under rubric be961369b4bb, not accuracy`. None when
+        every gold label is human."""
+        judges = self.judges()
+        if not judges:
+            return None
+        names = ", ".join(f"{jid} under rubric {rs}" if rs else f"{jid} (no rubric recorded)" for jid, rs in judges)
+        n_human = sum(1 for g in self.gold.values() if g.source == "human")
+        human = f" ({n_human} papers have human gold)" if n_human else ""
+        return f"agreement with judge {names}, not accuracy{human}"
+
     def contested_tag_count(self) -> int:
         return sum(len(g.contested_tags) for g in self.gold.values())
 
@@ -444,6 +471,7 @@ def gold_fields(resolved: list[ResolvedSet], rubric_sha: str | None = None) -> d
         "gold_rubric_sha": rubric_sha,
         "label_sources": {rs.task: rs.source_counts() for rs in resolved},
         "gold_sha": {rs.task: rs.fingerprint() for rs in resolved},
+        "gold_judges": {rs.task: [list(j) for j in rs.judges()] for rs in resolved},
     }
 
 
