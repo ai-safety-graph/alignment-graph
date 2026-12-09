@@ -458,6 +458,10 @@ def _ensure_columns(conn: PgConnection) -> None:
         ("papers", "llm_reason", "TEXT"),
         ("papers", "llm_model", "TEXT"),
         ("papers", "llm_classified_at", "TIMESTAMPTZ"),
+        # llm_classify.PROMPT_SHA of the prompt + schema that made the
+        # verdict, so verdicts from different prompt versions can be told
+        # apart. NULL for rows classified before it was recorded.
+        ("papers", "llm_prompt_sha", "TEXT"),
         # Set while a paper is in flight in a submitted-but-uncollected
         # OpenAI Batch API job (llm_classify.py's submit_batch/collect_batch)
         # so it isn't also picked up by the synchronous path meanwhile.

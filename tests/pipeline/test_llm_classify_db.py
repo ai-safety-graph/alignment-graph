@@ -54,7 +54,7 @@ def cleanup_ids(conn):
 
 def _row(conn, pid):
     return conn.execute(
-        "SELECT llm_relevant, llm_confidence, llm_tags, llm_reason, llm_model, llm_classified_at "
+        "SELECT llm_relevant, llm_confidence, llm_tags, llm_reason, llm_model, llm_classified_at, llm_prompt_sha "
         "FROM papers WHERE id = %s",
         (pid,),
     ).fetchone()
@@ -74,6 +74,7 @@ def test_classify_papers_only_writes_eligible_unclassified_rows(conn, make_paper
     assert row["llm_reason"] == "stub"
     assert row["llm_model"] == "test-model"
     assert row["llm_classified_at"] is not None
+    assert row["llm_prompt_sha"] == llm_classify.PROMPT_SHA
 
     assert _row(conn, not_kept)["llm_classified_at"] is None
 
@@ -135,6 +136,7 @@ class _FakeClient:
         return SimpleNamespace(text=self._file_contents.get(file_id, ""))
 
     def _batches_create(self, **kwargs):
+        self.create_kwargs = kwargs
         return self._batch
 
     def _batches_retrieve(self, batch_id):
@@ -168,6 +170,7 @@ def test_submit_batch_marks_papers_and_records_state(conn, make_paper, cleanup_i
     result = submit_batch(conn, model="test-model", client=client)
 
     assert result == {"batch_id": "batch_abc", "n_requests": 2}
+    assert client.create_kwargs["metadata"]["prompt_sha"] == llm_classify.PROMPT_SHA
     assert len(client.uploaded_files) == 1
     submitted_ids = {json.loads(line)["custom_id"] for line in client.uploaded_files[0][1].decode().splitlines()}
     assert submitted_ids == {a, b}
@@ -460,7 +463,7 @@ def test_collect_batch_completed_writes_results(conn, make_paper, cleanup_ids, b
 
     fake_batch = SimpleNamespace(
         id="batch_3", status="completed", output_file_id="file_out", error_file_id=None,
-        model="test-model", request_counts=SimpleNamespace(completed=1, total=1, failed=0),
+        model="test-model", metadata={"prompt_sha": "abc123def456"}, request_counts=SimpleNamespace(completed=1, total=1, failed=0),
         usage=SimpleNamespace(
             input_tokens=1300, output_tokens=50,
             input_tokens_details=SimpleNamespace(cached_tokens=1260),
@@ -472,8 +475,11 @@ def test_collect_batch_completed_writes_results(conn, make_paper, cleanup_ids, b
     assert result == {"status": "completed", "collected": True, "classified": 1, "relevant": 1, "errors": 0}
 
     row = conn.execute(
-        "SELECT llm_relevant, llm_tags, llm_model, llm_classified_at, llm_batch_id FROM papers WHERE id = %s", (pid,)
+        "SELECT llm_relevant, llm_tags, llm_model, llm_classified_at, llm_batch_id, llm_prompt_sha "
+        "FROM papers WHERE id = %s", (pid,)
     ).fetchone()
+    # The sha the batch was submitted with, not the collecting code's own.
+    assert row["llm_prompt_sha"] == "abc123def456"
     assert row["llm_relevant"] is True
     assert list(row["llm_tags"]) == ["alignment and value specification"]
     assert row["llm_model"] == "test-model"
