@@ -48,7 +48,7 @@ The file is append-only, with one judgment per line. Never edit or delete a line
   - For a human, `id` is a handle.
 - **`prompt_sha` and `rubric_sha`** record which judge prompt and which version of `evals/rubric.md` produced the label (`null` if unknown).
 - **`run_id`** groups the annotations of one labelling run or session.
-- **`"legacy": true`** marks the 80 labels migrated from the old `data/*_eval_set.json` files by `scripts/migrate_eval_sets.py`. Claude made them, but nothing recorded the model, prompt or rubric (`labeller.id` is `claude-unrecorded`). They are **not** human labels.
+- **`"legacy": true`** marks the 111 annotations migrated from the old `data/*_eval_set.json` files by `scripts/migrate_eval_sets.py`: a relevance label for each of 80 papers, plus a tags label for the 31 of them labelled relevant. Claude made them, but nothing recorded the model, prompt or rubric (`labeller.id` is `claude-unrecorded`). They are **not** human labels.
 
 ## Gold policy
 
@@ -65,6 +65,9 @@ How a consensus is reached:
 - **LLM judges must agree unanimously.** Humans decide by strict majority, and a tie counts as a disagreement.
 - **A disagreement makes the paper `contested`.** Contested papers are left out of scoring and counted in the eval header.
 - **Tags are resolved one phrase at a time.** A phrase the labellers disagree on is left out, but the rest of the paper is still scored.
+- **Tags follow the relevance label.** In `eval_llm_classify.py` (`resolve_tag_set`):
+  - A paper whose relevance gold is "not relevant" has no tags to score, whatever older tag labels say.
+  - Otherwise its tags come only from the same kind of labeller as its relevance gold (human, recorded judge or legacy). A human's relevance call is never paired with an LLM's tags. If that labeller gave no tags, the paper's tags are unlabeled.
 - **Recorded LLM judges outrank legacy labels.** Legacy labels are used only when no recorded judge has labelled the paper, so a judge that disagrees with a legacy label doesn't make the paper contested.
 - **`rubric_sha` can restrict the LLM pool.** If a `rubric_sha` is given, only LLM annotations made under that rubric count, which excludes the legacy labels.
 

@@ -8,9 +8,10 @@ committed label store (evals/labels/annotations.jsonl) as a
 `prefer-human` gold policy ranks above any LLM label (see evals/README.md).
 
 Writes after every paper, so a session can stop at any time. Papers you
-have already labelled are skipped. --set also adds each reviewed paper to
-that eval set (created if needed), so eval_llm_classify.py --set <name>
-scores it.
+have already labelled are skipped; a paper you only judged for relevance
+(e.g. in build_relevance_eval_set.py) is asked again, since it still needs
+tags. --set also adds each reviewed paper to that eval set (created if
+needed), so eval_llm_classify.py --set <name> scores it.
 
 Usage:
     python scripts/build_llm_eval_set.py --labeller alice --n 20
@@ -34,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from _labels import (  # noqa: E402
     add_to_set,
     append_annotations,
-    human_labelled,
+    human_done_for_llm_set,
     load_annotations,
     make_annotation,
     now_ts,
@@ -70,7 +71,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=None, help="Random seed for sampling (unset = different sample each run)")
     args = ap.parse_args()
 
-    already_reviewed = human_labelled(load_annotations(), args.labeller, "relevant")
+    already_reviewed = human_done_for_llm_set(load_annotations(), args.labeller)
     run_id = f"build_llm_eval_set-{args.labeller}-{now_ts()}"
 
     conn = connect(args.db)

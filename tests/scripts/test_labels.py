@@ -15,6 +15,7 @@ from _labels import (  # noqa: E402
     add_to_set,
     append_annotations,
     gold_fields,
+    human_done_for_llm_set,
     human_labelled,
     index_annotations,
     load_annotations,
@@ -23,6 +24,7 @@ from _labels import (  # noqa: E402
     make_set,
     resolve_gold,
     resolve_set,
+    resolve_tag_set,
     save_set,
     set_path,
 )
@@ -248,3 +250,123 @@ def test_gold_fields_rejects_mixed_policies():
     anns = [llm(True)]
     with pytest.raises(LabelStoreError, match="policies"):
         gold_fields([resolve_set([A], anns, "relevant"), resolve_set([A], anns, "tags", "llm-only")])
+
+
+# --- regression tests for the #102/#103 review findings -----------------------
+
+
+class TestValidationFixes:
+    def test_non_object_line_names_its_line_number(self, tmp_path):
+        path = tmp_path / "a.jsonl"
+        path.write_text(json.dumps(llm(True)) + "\n[1]\n")
+        with pytest.raises(LabelStoreError, match=r":2: an annotation must be a JSON object"):
+            load_annotations(path)
+
+    @pytest.mark.parametrize("bad", ["true", 1, False, None])
+    def test_legacy_must_be_literal_true(self, bad):
+        a = legacy(True)
+        a["legacy"] = bad
+        with pytest.raises(LabelStoreError, match="legacy"):
+            from _labels import validate_annotation
+            validate_annotation(a)
+
+    @pytest.mark.parametrize("bad", ["yesterday", "2026-12-08T00:00:00", 20261208])
+    def test_ts_must_be_iso_with_timezone(self, bad):
+        with pytest.raises(LabelStoreError, match="ts"):
+            make_annotation(A, "relevant", True, kind="llm", labeller_id="m", run_id="r", ts=bad)
+
+    def test_humans_latest_judgment_compares_times_not_text(self):
+        # As text, "...:00.5Z" < "...:00Z"; as times it is half a second later.
+        anns = [human(True, ts="2026-12-08T12:00:00Z"), human(False, ts="2026-12-08T12:00:00.5Z")]
+        assert resolve_gold(anns, A, "relevant").value is False
+        mixed = [human(True, ts="2026-12-08T12:00:00+00:00"), human(False, ts="2026-12-08T13:00:00+01:00"),
+                 human(True, ts="2026-12-08T12:30:00Z")]
+        assert resolve_gold(mixed, A, "relevant").value is True  # 12:30Z is the latest
+
+
+class TestTagsFollowRelevance:
+    TAGS = {"x": True, "y": False}
+
+    def tags_for(self, anns, aids=(A,), policy="prefer-human"):
+        rel = resolve_set(list(aids), anns, "relevant", policy)
+        return resolve_tag_set(rel, anns)
+
+    def test_human_not_relevant_overrides_legacy_tags(self):
+        # The #103 high finding: legacy tags must not be scored once a human says not relevant.
+        anns = [legacy(True), legacy(self.TAGS, "tags"), human(False)]
+        ts = self.tags_for(anns)
+        assert ts.gold == {} and ts.not_relevant == [A]
+
+    def test_judge_not_relevant_overrides_legacy_tags(self):
+        anns = [legacy(True), legacy(self.TAGS, "tags"), llm(False)]
+        assert self.tags_for(anns).not_relevant == [A]
+
+    def test_tags_come_from_the_relevance_tier(self):
+        anns = [legacy(True), legacy(self.TAGS, "tags"), human(True), human({"x": False}, "tags")]
+        g = self.tags_for(anns).gold[A]
+        assert (g.value, g.source) == ({"x": False}, "human")
+
+    def test_human_relevant_without_human_tags_is_unlabeled_not_legacy(self):
+        anns = [legacy(True), legacy(self.TAGS, "tags"), human(True)]
+        ts = self.tags_for(anns)
+        assert ts.gold == {} and ts.unlabeled == [A]
+
+    def test_recorded_judge_tags_do_not_mix_with_legacy(self):
+        anns = [legacy(True), legacy(self.TAGS, "tags"), llm(True), llm({"y": True}, "tags")]
+        g = self.tags_for(anns).gold[A]
+        assert (g.value, g.source) == ({"y": True}, "llm-single")
+
+    def test_legacy_only_behaves_as_before(self):
+        anns = [legacy(True), legacy(self.TAGS, "tags")]
+        g = self.tags_for(anns).gold[A]
+        assert (g.value, g.source) == (self.TAGS, "legacy")
+
+    def test_llm_only_policy_ignores_human_tags(self):
+        anns = [llm(True), llm({"x": True}, "tags"), human(False), human({"x": False}, "tags")]
+        g = self.tags_for(anns, policy="llm-only").gold[A]
+        assert g.value == {"x": True}
+
+    def test_contested_or_unlabeled_relevance_leaves_paper_out(self):
+        anns = [llm(True), llm(False), llm(self.TAGS, "tags")]
+        ts = self.tags_for(anns, aids=(A, B))
+        assert ts.gold == {} and ts.unlabeled == [] and ts.not_relevant == []
+
+    def test_header_counts_not_relevant(self):
+        anns = [legacy(True), legacy(self.TAGS, "tags"), legacy(False, aid=B)]
+        ts = self.tags_for(anns, aids=(A, B))
+        assert ts.header() == "gold (tags, prefer-human): 0 human, 1 legacy, 0 contested, 1 not-relevant"
+
+    def test_needs_a_relevance_set(self):
+        with pytest.raises(LabelStoreError):
+            resolve_tag_set(resolve_set([A], [], "tags"), [])
+
+    def test_unknown_tier_raises(self):
+        with pytest.raises(LabelStoreError, match="tier"):
+            resolve_gold([], A, "tags", tier="robot")
+
+
+class TestRestrict:
+    def test_restricted_set_describes_only_the_scored_papers(self):
+        anns = [legacy(True), legacy(False, aid=B)]
+        full = resolve_set([A, B], anns, "relevant")
+        part = full.restrict([A])
+        assert set(part.gold) == {A}
+        assert part.source_counts()["legacy"] == 1
+        assert part.fingerprint() != full.fingerprint()
+        assert part.fingerprint() == resolve_set([A], anns, "relevant").fingerprint()
+
+
+class TestHumanDoneForLlmSet:
+    def test_relevance_only_judgment_still_needs_tags(self):
+        anns = [human(True, who="alice"),                                  # A: relevant, no tags yet
+                human(False, aid=B, who="alice"),                          # B: not relevant, done
+                human(True, aid="https://arxiv.org/abs/2401.00003", who="alice"),
+                human({"x": True}, "tags", aid="https://arxiv.org/abs/2401.00003", who="alice")]
+        assert human_done_for_llm_set(anns, "alice") == {B, "https://arxiv.org/abs/2401.00003"}
+
+    def test_uses_latest_relevance_call(self):
+        anns = [human(False, who="alice", ts="2026-12-01T00:00:00Z"), human(True, who="alice", ts="2026-12-02T00:00:00Z")]
+        assert human_done_for_llm_set(anns, "alice") == set()
+
+    def test_other_labellers_do_not_count(self):
+        assert human_done_for_llm_set([human(False, who="bob")], "alice") == set()
