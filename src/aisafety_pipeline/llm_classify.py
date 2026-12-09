@@ -242,8 +242,8 @@ def prompt_sha(system_prompt: str = SYSTEM_PROMPT, schema: dict = _RESPONSE_JSON
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
-# Stored in papers.llm_prompt_sha and logged by the eval scripts, so verdicts
-# from different prompt versions can be told apart.
+# Stored in papers.llm_prompt_sha (and recorded in eval run logs), so
+# verdicts from different prompt versions can be told apart.
 PROMPT_SHA = prompt_sha()
 
 
