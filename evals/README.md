@@ -44,6 +44,11 @@ Its version, `rubric_sha`, is the first 12 hex characters of a sha256 over the f
 | `llm-v1` | 50 | The LLM classifier, on relevance and tags. Legacy labels. |
 | `relevance-v1` | 30 | The stage-2 centroid filter, on relevance. Legacy labels. |
 | `canary` | 14 | The judge itself. Unambiguous papers whose expected answer is the stratum (`clear-safety` / `clear-unrelated`), not an annotation. `judge_report.py` requires 100% and exits 2 on a miss. Built by `scripts/make_canary_set.py`. |
+| `random-relevant-v1` | 300 | Production precision: a random sample of `llm_relevant = true` (the 2026-12-07 prompt A/B's `setseed(0.42)` draw). Score the stored verdicts with `eval_llm_classify.py --stored`, or the current prompt live. |
+| `random-rejected-v1` | 150 | Recall within the stage-2 frame: a seeded random sample of the papers the classifier rejected. Combine with `random-relevant-v1` only through the two frame sizes, never by pooling. |
+| `borderline-v1` | 42 | Regression set of known hard cases (A/B flips, reason/verdict contradictions, untagged relevant papers, 2604.16224). Not random, so its numbers say nothing about production rates. |
+
+`scripts/build_eval_set.py --as-of YYYY-MM-DD` builds the last three sets reproducibly: the DB frames are frozen at `--as-of`, random draws use `sha256(seed:aid)` order (`scripts/_sampling.py`), and `created` is the `--as-of` date, so a rebuild writes byte-identical files as long as no paper in a frame has been reclassified since (`--as-of` freezes the frames against new papers, not changed verdicts; the committed file is the record). `--check` rebuilds and compares without writing, and exits 1 on a difference or a missing file. A set file is never changed in place: to change a set, build a new version. These sets were committed unlabelled; `judge_labels.py` labels them.
 
 ## Annotations: `labels/annotations.jsonl`
 

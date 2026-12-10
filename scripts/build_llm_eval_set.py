@@ -40,6 +40,7 @@ from _labels import (  # noqa: E402
     make_annotation,
     now_ts,
 )
+from _sampling import uniform_sample  # noqa: E402
 
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.taxonomy import TAXONOMY  # noqa: E402
@@ -91,9 +92,7 @@ def main() -> int:
         print(f"{YELLOW}eval-set:{RESET} no unreviewed kept+embedded papers left.")
         return 0
 
-    rng = random.Random(args.seed)
-    rng.shuffle(candidates)
-    batch = candidates[: args.n]
+    batch = uniform_sample(candidates, args.n, random.Random(args.seed))
 
     print(f"{BLUE}eval-set:{RESET} reviewing {len(batch)} papers, "
           f"{len(already_reviewed)} already labelled by {args.labeller!r}\n")
