@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from _sampling import hash_key
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EVALS_DIR = REPO_ROOT / "evals"
 ANNOTATIONS_PATH = EVALS_DIR / "labels" / "annotations.jsonl"
@@ -605,3 +607,85 @@ def human_done_for_llm_set(annotations: list[dict], labeller_id: str) -> set[str
         latest_rel[a["aid"]] = a
     tagged = {a["aid"] for a in mine if a["task"] == "tags"}
     return tagged | {aid for aid, a in latest_rel.items() if a["value"] is False}
+
+
+# --- human review ----------------------------------------------------------------
+
+# Review-queue buckets, in the order review_labels.py offers them.
+REVIEW_BUCKETS = ("contested", "classifier-split", "judge-borderline", "random")
+# The set holding Session D's classifier-split papers (make_review_split_set.py).
+SPLIT_SET = "review-split-v1"
+# Sets never offered for human review by default: the canary's answers are
+# its strata, not labels.
+NOT_REVIEWED_BY_DEFAULT = ("canary",)
+
+
+def rubric_sections(path: Path = RUBRIC_PATH) -> dict[str, str]:
+    """The rubric split at its `##` and `###` headings: heading text (without
+    the hashes) -> the text up to the next heading of either level, stripped.
+    So "1. Relevance" holds only the core definition, before "1.1"."""
+    sections: dict[str, str] = {}
+    heading: str | None = None
+    body: list[str] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.startswith(("## ", "### ")):
+            if heading is not None:
+                sections[heading] = "\n".join(body).strip()
+            heading, body = line.lstrip("#").strip(), []
+        elif heading is not None:
+            body.append(line)
+    if heading is not None:
+        sections[heading] = "\n".join(body).strip()
+    return sections
+
+
+def latest_judge_annotations(group: list[dict]) -> list[dict]:
+    """The recorded-judge annotations of one (paper, task) group that vote
+    on its gold: the newest judge version's (legacy and humans left out)."""
+    return _latest_version([a for a in group if a["labeller"]["kind"] == "llm" and not is_legacy(a)])
+
+
+def review_queue(
+    aids: list[str],
+    annotations: list[dict] | dict[tuple[str, str], list[dict]],
+    labeller_id: str,
+    *,
+    split_aids: set[str] | frozenset[str] = frozenset(),
+    seed: int = 0,
+) -> list[tuple[str, str]]:
+    """The papers `labeller_id` has not yet judged for relevance, as (aid,
+    bucket) in review order:
+
+    1. `contested`: the judge's samples disagree (llm-only gold contested),
+       or the humans so far are tied;
+    2. `classifier-split`: in `split_aids` (repeated classifier runs
+       disagreed);
+    3. `judge-borderline`: a sample of the newest judge version flagged it;
+    4. `random`: everything else.
+
+    A paper is in its first matching bucket only. Contested and split papers
+    are ordered by aid; borderline and random papers by the seeded hash
+    order of _sampling.hash_sample, so the order is stable as the store
+    grows."""
+    index = annotations if isinstance(annotations, dict) else index_annotations(annotations)
+    done = {aid for (aid, task), group in index.items() if task == "relevant"
+            and any(a["labeller"]["kind"] == "human" and a["labeller"]["id"] == labeller_id for a in group)}
+    buckets: dict[str, list[str]] = {b: [] for b in REVIEW_BUCKETS}
+    for aid in dict.fromkeys(aids):
+        if aid in done:
+            continue
+        llm = resolve_gold(index, aid, "relevant", "llm-only")
+        mixed = resolve_gold(index, aid, "relevant", "prefer-human")
+        if (llm is not None and llm.contested) or (mixed is not None and mixed.contested):
+            buckets["contested"].append(aid)
+        elif aid in split_aids:
+            buckets["classifier-split"].append(aid)
+        elif any(a["borderline"] for a in latest_judge_annotations(index.get((aid, "relevant"), []))):
+            buckets["judge-borderline"].append(aid)
+        else:
+            buckets["random"].append(aid)
+    buckets["contested"].sort()
+    buckets["classifier-split"].sort()
+    for b in ("judge-borderline", "random"):
+        buckets[b].sort(key=lambda aid: hash_key(seed, aid))
+    return [(aid, b) for b in REVIEW_BUCKETS for aid in buckets[b]]
