@@ -18,7 +18,9 @@ from compare_runs import (  # noqa: E402
     arm_from_cache,
     arm_from_record,
     compare,
+    default_noise,
     find_run,
+    resolve_review,
     selection_warning,
     verdict_lines,
 )
@@ -232,8 +234,8 @@ def test_compare_review_queue_and_decided_subset():
     rev = Arm("review2", {"a": True, "d": False}, needs_review=["b", "c"])
     rep = compare(single, rev, gold, n_boot=0)
     assert rep["n_common"] == 2 and rep["ci"] is None
-    assert rep["review"]["b"] == {"n": 2, "coverage": 0.5, "gold_relevant": 1, "gold_not_relevant": 1,
-                                  "no_gold": 0}
+    assert rep["review"]["b"] == {"n": 2, "coverage": 0.5, "resolution": None, "gold_relevant": 1,
+                                  "gold_not_relevant": 1, "no_gold": 0}
     assert "a" not in rep["review"]
 
 
@@ -258,3 +260,50 @@ def test_selection_warning_only_for_stored_arm_on_selected_frame():
     assert "ab:stored" in selection_warning([Arm("ab:stored", {}), fresh], frame)
     assert selection_warning([fresh, fresh], frame) is None
     assert selection_warning([stored, fresh], "Groups (ab-flip 13, ...)") is None
+
+
+def test_review_queue_resolution_compares_all_papers():
+    gold = {"a": True, "b": False, "c": True, "d": False, "e": True}
+    single = Arm("single", {"a": True, "b": True, "c": False, "d": False, "e": True})
+    rev = Arm("review2", {"a": True, "d": False, "e": True}, needs_review=["b", "c"])
+    oracle = resolve_review(rev, gold, "oracle")
+    assert oracle.verdicts == {"a": True, "b": False, "c": True, "d": False, "e": True}
+    assert resolve_review(rev, gold, "reject").verdicts["c"] is False
+    assert resolve_review(rev, gold, "accept").verdicts["b"] is True
+    rep = compare(single, oracle, gold, n_boot=0)
+    assert rep["n_common"] == 5  # every paper, not just the decided ones
+    assert rep["correctness"]["a_wrong_b_right"] == 2  # the reviewer fixes b and c
+    assert rep["review"]["b"]["coverage"] == pytest.approx(3 / 5)
+    assert rep["review"]["b"]["resolution"] == "oracle"
+
+
+def test_undefined_metric_gives_no_fake_delta():
+    gold = {"a": True, "b": True}
+    rep = compare(Arm("A", {"a": True, "b": True}), Arm("B", {"a": False, "b": False}), gold, n_boot=50)
+    assert rep["b"]["p"] is None and rep["delta"]["p"] is None
+    assert rep["delta"]["r"] == pytest.approx(-1.0)
+    assert "Δ precision n/a" in verdict_lines(rep, None)[1]
+
+
+def test_verdict_within_noise_floor():
+    gold = {str(i): i % 2 == 0 for i in range(40)}
+    a = Arm("A", {k: True for k in gold})
+    b = Arm("B", dict(gold))
+    rep = compare(a, b, gold, n_boot=200)
+    # a "noise" pair showing the very same change: the gain is within it
+    lines = verdict_lines(rep, compare(a, b, gold, n_boot=200))
+    assert "within the noise floor" in lines[1]
+
+
+def test_default_noise_needs_matching_prompt_and_full_repeats(tmp_path):
+    c = _cache(tmp_path, {"a": [True, False], "b": [True, True], "c": [False]})
+    meta = {"model": M, "prompt_sha": S}
+    a = Arm("policy:single", {"a": True, "b": True}, meta=meta)
+    b = Arm("policy:agree2", {"a": False, "b": True}, meta=meta)
+    c0, c1 = default_noise(a, b, c, ["a", "b", "c"], model=M, sha=S)
+    assert set(c0.verdicts) == {"a", "b"}  # only the papers A and B paired
+    assert c1.verdicts == {"a": False, "b": True}
+    other = Arm("run:6", {"a": True, "b": True}, meta={"model": M, "prompt_sha": None})
+    assert default_noise(other, b, c, ["a", "b"], model=M, sha=S) is None
+    with_c = Arm("x", {"a": True, "c": True}, meta=meta)
+    assert default_noise(with_c, with_c, c, ["a", "c"], model=M, sha=S) is None  # c lacks repeat 1

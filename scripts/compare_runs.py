@@ -16,8 +16,10 @@ An arm (A, B, and the two --noise arms) is one of:
                            agree2     relevant only if repeats 0 and 1 both say so
                            majority3  majority of repeats 0, 1, 2
                            review2    repeats 0 and 1 agree -> that verdict;
-                                      they disagree -> needs_review (left out
-                                      of P/R, reported as a review queue)
+                                      they disagree -> needs_review. Scored with
+                                      the queue resolved by gold (a perfect
+                                      reviewer), with all-reject and all-accept
+                                      bounds alongside
     ab:<stored|old|new>  the 2026-12-07 prompt A/B file (--ab-file): stored
                          production verdicts (relevant by construction:
                          the A/B sampled stored-relevant papers), the old
@@ -30,10 +32,13 @@ Reported, over the papers both arms scored:
     wrong, c = A wrong and B right), plus one on the verdict flips;
   - each arm's relevance P/R/F1 and the paired-bootstrap 95% CI of the
     change B − A;
-  - the same for the noise pair, and whether the change stands out.
+  - the same for the noise pair, and whether the change stands out: a
+    metric stands out when its Δ CI excludes 0 and |Δ| exceeds the noise
+    pair's whole Δ CI.
 
-With no --noise, the noise floor is cache:0 vs cache:1 when the cache holds
-two repeats for this set. Gold comes from the label store under
+With no --noise, the noise floor is cache:0 vs cache:1 of --model /
+--prompt-sha, on the papers the main comparison paired, when the cache
+holds both repeats and arms A and B use that model and prompt. Gold comes from the label store under
 --gold-policy, resolved now, so both arms are scored against the same
 labels; against LLM gold the metrics are agreement with the judge, not
 accuracy.
@@ -60,6 +65,7 @@ from _eval_common import (
     RUN_LOG_PATH,
     YELLOW,
     Counts,
+    _ratios,
     add_gold_args,
     file_fingerprint,
     fmt_ci_note,
@@ -68,7 +74,6 @@ from _eval_common import (
     non_negative_int,
     outcome,
     paired_bootstrap_ci,
-    prf1,
 )
 from _labels import REPO_ROOT, ResolvedSet, load_annotations, resolve_set
 from _llm_cache import LlmCache
@@ -245,7 +250,7 @@ def compare(a: Arm, b: Arm, gold: dict[str, bool], *, n_boot: int = 1000, seed: 
     better = sum(br and not ar for ar, br in zip(a_right, b_right, strict=True))
     ca = sum((p for p, _ in pairs), Counts())
     cb = sum((q for _, q in pairs), Counts())
-    ma, mb = prf1(ca.tp, ca.fp, ca.fn), prf1(cb.tp, cb.fp, cb.fn)
+    ma, mb = _ratios(ca), _ratios(cb)
     out = {
         "n_common": len(common),
         "only_a": len(set(a.verdicts) - set(b.verdicts)),
@@ -258,25 +263,50 @@ def compare(a: Arm, b: Arm, gold: dict[str, bool], *, n_boot: int = 1000, seed: 
         "n_scored": len(scored),
         "correctness": {"a_right_b_wrong": worse, "a_wrong_b_right": better,
                         "mcnemar_p": mcnemar_exact(worse, better)},
-        "a": {"counts": ca, "p": ma[0], "r": ma[1], "f1": ma[2]},
-        "b": {"counts": cb, "p": mb[0], "r": mb[1], "f1": mb[2]},
-        "delta": {"p": mb[0] - ma[0], "r": mb[1] - ma[1], "f1": mb[2] - ma[2]},
+        "a": {"counts": ca, **ma},
+        "b": {"counts": cb, **mb},
+        # None where either arm's metric is undefined (0/0), never a fake 0.
+        "delta": {m: (mb[m] - ma[m] if ma[m] is not None and mb[m] is not None else None) for m in ma},
         "ci": paired_bootstrap_ci(pairs, n=n_boot, seed=seed, alpha=ALPHA),
         "review": {},
     }
     for side, arm in (("a", a), ("b", b)):
         if arm.needs_review:
             q = arm.needs_review
-            decided = len(arm.verdicts)
+            decided = len(set(arm.verdicts) - set(q))
             out["review"][side] = {"n": len(q), "coverage": decided / (decided + len(q)),
+                                   "resolution": arm.meta.get("review_resolution"),
                                    "gold_relevant": sum(1 for x in q if gold.get(x) is True),
                                    "gold_not_relevant": sum(1 for x in q if gold.get(x) is False),
                                    "no_gold": sum(1 for x in q if x not in gold)}
     return out
 
 
-def _signed(x: float) -> str:
-    return f"{x:+.3f}"
+def resolve_review(arm: Arm, gold: dict[str, bool], how: str) -> Arm:
+    """The arm with its needs_review papers decided: `oracle` by gold (a
+    perfect human reviewer; papers without gold stay out), `reject` all
+    not relevant, `accept` all relevant. Decided papers keep their verdict.
+    Without this, pairing a review policy with another arm covers only
+    the papers it decided, where review2 equals repeat 0 by definition."""
+    if how not in ("oracle", "reject", "accept"):
+        raise ValueError(how)
+    filled = dict(arm.verdicts)
+    for x in arm.needs_review:
+        if how == "oracle":
+            if x in gold:
+                filled[x] = gold[x]
+        else:
+            filled[x] = how == "accept"
+    return Arm(f"{arm.label}[queue:{how}]", filled, list(arm.needs_review),
+               {**arm.meta, "review_resolution": how})
+
+
+def _signed(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:+.3f}"
+
+
+def _val(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:.3f}"
 
 
 def _ci(bounds) -> str:
@@ -299,7 +329,7 @@ def print_report(a: Arm, b: Arm, rep: dict, *, title: str) -> None:
     for side in ("a", "b"):
         m = rep[side]
         k = m["counts"]
-        print(f"  {side.upper()}  precision={m['p']:.3f} recall={m['r']:.3f} f1={m['f1']:.3f}  "
+        print(f"  {side.upper()}  precision={_val(m['p'])} recall={_val(m['r'])} f1={_val(m['f1'])}  "
               f"(tp={k.tp} fp={k.fp} fn={k.fn} tn={k.tn})")
     ci = rep["ci"] or {}
     names = {"p": "precision", "r": "recall", "f1": "f1"}
@@ -309,7 +339,7 @@ def print_report(a: Arm, b: Arm, rep: dict, *, title: str) -> None:
     for side, rv in rep["review"].items():
         print(f"  {YELLOW}needs_review ({side.upper()}){RESET}: {rv['n']} papers, coverage {rv['coverage']:.1%}; "
               f"gold relevant {rv['gold_relevant']}, not relevant {rv['gold_not_relevant']}, "
-              f"no gold {rv['no_gold']}. The paired test covers decided papers only.")
+              f"no gold {rv['no_gold']}; queue resolved as {rv['resolution']!r} above.")
 
 
 def verdict_lines(rep: dict, noise: dict | None) -> list[str]:
@@ -321,16 +351,36 @@ def verdict_lines(rep: dict, noise: dict | None) -> list[str]:
     ci = rep["ci"] or {}
     for m, name in (("p", "precision"), ("r", "recall"), ("f1", "f1")):
         bounds = ci.get(m)
-        excl = bounds is not None and (bounds[0] > 0 or bounds[1] < 0)
-        floor = ""
+        delta = rep["delta"][m]
+        excl = bounds is not None and delta is not None and (bounds[0] > 0 or bounds[1] < 0)
+        floor, call = "", "CI excludes 0" if excl else "not distinguishable from 0"
         if noise is not None:
             nb = (noise["ci"] or {}).get(m)
             floor = f"; noise floor Δ {_signed(noise['delta'][m])} {_ci(nb)}"
-        lines.append(f"Δ {name} {_signed(rep['delta'][m])} {_ci(bounds)}{floor} -> "
-                     + ("CI excludes 0" if excl else "not distinguishable from 0"))
+            if excl and nb is not None:
+                reach = max(abs(nb[0]), abs(nb[1]))
+                call = ("CI excludes 0 and stands out from the noise floor" if abs(delta) > reach
+                        else "CI excludes 0, but within the noise floor's range: treat as noise")
+        lines.append(f"Δ {name} {_signed(delta)} {_ci(bounds)}{floor} -> {call}")
     if noise is not None and rep["flip_rate"] is not None and noise["flip_rate"] is not None:
         lines.append(f"flip rate {rep['flip_rate']:.1%} vs noise floor {noise['flip_rate']:.1%}")
     return lines
+
+
+def default_noise(a: Arm, b: Arm, cache: LlmCache, aids: list[str], *, model: str,
+                  sha: str) -> tuple[Arm, Arm] | None:
+    """cache:0 vs cache:1 of (model, sha), restricted to the papers A and B
+    both decided, so the floor is measured on the same papers. None unless
+    both arms come from that model and prompt (an A/B arm, whose prompt is
+    unrecorded, never qualifies) and every paired paper has both repeats."""
+    for arm in (a, b):
+        if arm.meta.get("model") != model or arm.meta.get("prompt_sha") != sha:
+            return None
+    common = sorted(set(a.verdicts) & set(b.verdicts))
+    c0, c1 = (arm_from_cache(cache, common, model=model, sha=sha, label=f"cache:{r}", repeat=r) for r in (0, 1))
+    if not common or c0.meta["missing"] or c1.meta["missing"]:
+        return None
+    return c0, c1
 
 
 def is_stored(arm: Arm) -> bool:
@@ -424,10 +474,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.noise:
             noise_arms = (build_arm(args.noise[0], **kw), build_arm(args.noise[1], **kw))
         else:
-            c0, c1 = (arm_from_cache(cache, aids, model=args.model, sha=args.prompt_sha,
-                                     label=f"cache:{r}", repeat=r) for r in (0, 1))
-            paired = len(set(c0.verdicts) & set(c1.verdicts))
-            noise_arms = (c0, c1) if paired >= len(aids) / 2 else None
+            noise_arms = default_noise(a, b, cache, aids, model=args.model, sha=args.prompt_sha)
         warnings = gold_warnings([a, b, *(noise_arms or ())], records, rel_gold, args)
     except CompareError as exc:
         print(f"{YELLOW}compare:{RESET} {exc}")
@@ -437,6 +484,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{YELLOW}compare:{RESET} {w}")
 
     boot = {"n_boot": args.bootstrap, "seed": args.bootstrap_seed}
+    bounds_views = []
+    if a.needs_review or b.needs_review:
+        print(f"{BLUE}compare:{RESET} needs_review papers are scored as a perfect reviewer would decide them "
+              "(by gold); the all-reject and all-accept bounds follow the verdict.")
+        bounds_views = [(how, compare(resolve_review(a, gold, how) if a.needs_review else a,
+                                      resolve_review(b, gold, how) if b.needs_review else b, gold, **boot))
+                        for how in ("reject", "accept")]
+        a = resolve_review(a, gold, "oracle") if a.needs_review else a
+        b = resolve_review(b, gold, "oracle") if b.needs_review else b
     rep = compare(a, b, gold, **boot)
     if rep["n_common"] == 0:
         print(f"{YELLOW}compare:{RESET} the two arms share no papers on this set.")
@@ -451,6 +507,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n{GREEN}verdict{RESET}")
     for line in verdict_lines(rep, noise):
         print(f"  {line}")
+    for how, view in bounds_views:
+        ci = view["ci"] or {}
+        print(f"  if the queue were all {how}ed: " + "  ".join(
+            f"{n} {_signed(view['delta'][m])} {_ci(ci.get(m))}"
+            for m, n in (("p", "Δ precision"), ("r", "Δ recall"), ("f1", "Δ f1"))))
     return 0
 
 
