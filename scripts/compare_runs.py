@@ -304,6 +304,19 @@ def fetch_texts(db: str | None, aids: list[str]) -> dict[str, tuple[str, str]]:
     return {r["id"]: (r["title"], r["summary"] or "") for r in rows}
 
 
+def decided(arm: Arm) -> set[str]:
+    """The papers an arm gave a verdict on or queued for review."""
+    return set(arm.verdicts) | set(arm.needs_review)
+
+
+def mixed_gold_message(rs: ResolvedSet) -> str:
+    """Why a comparison over human and LLM gold at once is refused: a paired
+    test would blend accuracy with agreement-with-the-judge."""
+    n = {k: len(v) for k, v in rs.tier_aids().items()}
+    return (f"the gold of the compared papers mixes {n['human']} human and {n['llm']} LLM labels. "
+            "Compare on one kind at a time: --gold-policy human-only, or llm-only.")
+
+
 def run_live(args, cache: LlmCache, aids: list[str]) -> tuple[Arm, Arm, tuple[Arm, Arm] | None] | None:
     """Classify both variants through the cache (only misses cost) and
     return (A, B, noise arms). None after a --dry-run."""
@@ -593,13 +606,13 @@ def main(argv: list[str] | None = None) -> int:
     rel_gold = resolve_set(aids, load_annotations(), "relevant", args.gold_policy, rubric_sha=args.rubric_sha)
     gold = {aid: g.value for aid, g in rel_gold.gold.items()}
     print(f"{BLUE}compare:{RESET} set {set_name!r}, {rel_gold.header()}")
-    if rel_gold.judge_note():
-        print(f"{BLUE}compare:{RESET} metrics below are {rel_gold.judge_note()}")
 
     cache = LlmCache()
     kw = {"set_name": set_name, "set_sha": set_sha, "aids": aids, "records": records, "cache": cache,
           "model": args.model, "sha": args.prompt_sha, "ab_file": args.ab_file}
     try:
+        if args.live and rel_gold.mixed:
+            raise CompareError(mixed_gold_message(rel_gold))  # --live scores the whole set: refuse before paying
         if args.live:
             live = run_live(args, cache, aids)
             if live is None:
@@ -613,10 +626,22 @@ def main(argv: list[str] | None = None) -> int:
             noise_arms = live_noise
         else:
             noise_arms = default_noise(a, b, cache, aids, model=args.model, sha=args.prompt_sha)
+        # Only the papers a pair of arms both decided are compared, so the
+        # gold of each pair (comparison and noise floor, which the verdict
+        # weighs against each other) must be of one kind, and the same kind.
+        pairs = [(a, b), *([noise_arms] if noise_arms else [])]
+        scored = [rel_gold.restrict(decided(x) & decided(y)) for x, y in pairs]
+        both = rel_gold.restrict(set().union(*(set(rs.gold) for rs in scored)))
+        if both.mixed:
+            raise CompareError(mixed_gold_message(both))
         warnings = gold_warnings([a, b, *(noise_arms or ())], records, rel_gold, args)
     except CompareError as exc:
         print(f"{YELLOW}compare:{RESET} {exc}")
         return 1
+    if both.judge_note():  # on the papers actually compared
+        print(f"{BLUE}compare:{RESET} metrics below are {both.judge_note()}")
+    elif both.gold:
+        print(f"{BLUE}compare:{RESET} metrics below are on human gold")
     sel = selection_warning([a, b, *(noise_arms or ())], str(eval_set.get("sampling_frame", "")))
     for w in [*warnings, *([sel] if sel else [])]:
         print(f"{YELLOW}compare:{RESET} {w}")

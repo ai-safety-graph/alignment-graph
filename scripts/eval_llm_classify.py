@@ -172,6 +172,36 @@ def score_paper(gold_relevant: bool, gold_tags: dict[str, bool],
     )
 
 
+def summarize(results: dict[str, PaperResult], boot: dict) -> dict:
+    """Summed relevance and tag counts over `results`, with bootstrap CIs
+    over whole papers (each paper's tag decisions move together; papers
+    with no reviewed tags add zero counts)."""
+    return {
+        "rel": sum((r.relevance for r in results.values()), Counts()),
+        "tag": sum((r.tags for r in results.values()), Counts()),
+        "ci": {"relevance": bootstrap_ci([r.relevance for r in results.values()], **boot),
+               "tags": bootstrap_ci([r.tags for r in results.values()], **boot)},
+    }
+
+
+def metrics_by_gold(by_gold: dict[str, dict], tiers: dict[str, list[str]]) -> dict:
+    """Run-log `metrics_by_gold`: per kind of gold, its paper count, metrics
+    and CIs."""
+    return {kind: {"n": len(tiers[kind]), "relevance": metrics_dict(m["rel"]), "tags": metrics_dict(m["tag"]),
+                   "ci": m["ci"]} for kind, m in by_gold.items()}
+
+
+def print_metrics(m: dict) -> None:
+    for name, c, ci, tn in (("relevance", m["rel"], m["ci"]["relevance"], True),
+                            ("tags", m["tag"], m["ci"]["tags"], False)):
+        p, r, f1 = prf1(c.tp, c.fp, c.fn)
+        counts = f"tp={c.tp} fp={c.fp} fn={c.fn}" + (f" tn={c.tn}" if tn else "")
+        print(f"{BLUE}{name}{RESET}{' ' * (11 - len(name))}{fmt_metric('precision', p, ci)}  {fmt_metric('recall', r, ci)}  "
+              f"{fmt_metric('f1', f1, ci)}  ({counts})")
+        for note in ci_note_lines(ci):
+            print(f"           {note}")
+
+
 def print_listings(results: dict[str, PaperResult], titles: dict[str, str]) -> None:
     width = max((len(pid) for pid in results), default=0)
 
@@ -229,9 +259,6 @@ def main() -> int:
     tag_gold = resolve_tag_set(rel_gold, annotations, rubric_sha=args.rubric_sha)
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {rel_gold.header()}")
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {tag_gold.header()}")
-    for task, rs in (("relevance", rel_gold), ("tag", tag_gold)):
-        if rs.judge_note():
-            print(f"{BLUE}eval:{RESET} {task} metrics below are {rs.judge_note()}")
 
     # A paper is scored only if its relevance has a gold label. Its tags are
     # scored over the phrases its tag gold reviewed: none if its relevance
@@ -311,25 +338,27 @@ def main() -> int:
         gold_tags: dict[str, bool] = tag_gold.gold[pid].value if pid in tag_gold.gold else {}
         results[pid] = score_paper(rel_gold.gold[pid].value, gold_tags, pred["relevant"], set(pred["tags"]))
 
-    rel = sum((r.relevance for r in results.values()), Counts())
-    tag = sum((r.tags for r in results.values()), Counts())
-    rel_p, rel_r, rel_f1 = prf1(rel.tp, rel.fp, rel.fn)
-    tag_p, tag_r, tag_f1 = prf1(tag.tp, tag.fp, tag.fn)
-
+    # Notes on the papers actually scored (after --limit and skips), so the
+    # human-gold count they mention matches the blocks below.
+    for task, rs in (("relevance", rel_gold.restrict(results)), ("tag", tag_gold.restrict(results))):
+        if rs.judge_note():
+            print(f"{BLUE}eval:{RESET} {task} metrics below are {rs.judge_note()}")
     boot = {"n": args.bootstrap, "seed": args.bootstrap_seed}
-    rel_ci = bootstrap_ci([r.relevance for r in results.values()], **boot)
-    # Resample whole papers: each paper's tag decisions move together.
-    # Papers with no reviewed tags (labeled not relevant) add zero counts.
-    tag_ci = bootstrap_ci([r.tags for r in results.values()], **boot)
-
-    print(f"{BLUE}relevance{RESET}  {fmt_metric('precision', rel_p, rel_ci)}  {fmt_metric('recall', rel_r, rel_ci)}  "
-          f"{fmt_metric('f1', rel_f1, rel_ci)}  (tp={rel.tp} fp={rel.fp} fn={rel.fn} tn={rel.tn})")
-    for note in ci_note_lines(rel_ci):
-        print(f"           {note}")
-    print(f"{BLUE}tags{RESET}       {fmt_metric('precision', tag_p, tag_ci)}  {fmt_metric('recall', tag_r, tag_ci)}  "
-          f"{fmt_metric('f1', tag_f1, tag_ci)}  (tp={tag.tp} fp={tag.fp} fn={tag.fn})")
-    for note in ci_note_lines(tag_ci):
-        print(f"           {note}")
+    pooled = summarize(results, boot)
+    rel, tag, rel_ci, tag_ci = pooled["rel"], pooled["tag"], pooled["ci"]["relevance"], pooled["ci"]["tags"]
+    # Human and LLM gold never pool in what is printed: with both, each kind
+    # gets its own block (the run log keeps the pooled numbers in `metrics`
+    # for comparability, and adds `metrics_by_gold`).
+    by_gold: dict[str, dict] = {}
+    tiers = rel_gold.restrict(results).tier_aids()
+    if tiers["human"]:
+        by_gold = {kind: summarize({pid: results[pid] for pid in aids}, boot) for kind, aids in tiers.items() if aids}
+    if rel_gold.restrict(results).mixed:
+        for kind, label in (("human", "on human gold"), ("llm", "on LLM gold (agreement with the judge)")):
+            print(f"{BLUE}{label}{RESET} (n={len(tiers[kind])})")
+            print_metrics(by_gold[kind])
+    else:
+        print_metrics(pooled)
     if error_ids:
         print(f"{YELLOW}eval:{RESET} {len(error_ids)} paper(s) failed to classify (parse/retry errors).")
 
@@ -379,6 +408,7 @@ def main() -> int:
                          for pid, r in results.items() if r.missed or r.extra},
             },
             extra={
+                **({"metrics_by_gold": metrics_by_gold(by_gold, tiers)} if by_gold else {}),
                 "mode": "stored" if args.stored else "live",
                 "model": (common_value(p["model"] for p in predictions.values()) if args.stored else args.model),
                 "limit": args.limit,

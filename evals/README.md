@@ -94,7 +94,8 @@ How it works:
 - self-agreement between its two samples (flip rate, Cohen's kappa);
 - agreement with the legacy labels, listing every disagreement with the judge's rationales for a person to read;
 - the canary set;
-- the borderline rate.
+- the borderline rate;
+- judge vs human, once enough human labels exist (see the gold policy below).
 
 ## Scoring the classifier: cache and repeats
 
@@ -152,6 +153,10 @@ gold (relevant, prefer-human): 0 human, 50 legacy, 0 contested
 ```
 
 The run log records these counts, plus the judges behind the gold (`gold_judges`: labeller id and rubric_sha per task), so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy, and the eval scripts say so, e.g. `metrics below are agreement with judge claude-opus-5-5 under rubric be961369b4bb, not accuracy`.
+
+**Human and LLM gold are never pooled.** Under `prefer-human`, once a set has both, `eval_llm_classify.py` and `eval_filter.py` print one block of metrics on human gold and one on LLM gold, each with its paper count. The run log keeps the pooled numbers in `metrics` (so older records stay comparable) and adds `metrics_by_gold: {human, llm}`. `compare_runs.py` refuses mixed gold: pass `--gold-policy human-only` or `llm-only`.
+
+**Judge vs human.** `judge_report.py` section 5 compares human gold with the judge's, per task: Cohen's kappa, a confusion table, and every relevance disagreement with both sides' rationales. It reports once a task has 30 papers with human gold (`--min-human`); before that it only counts them.
 
 ## How to contribute labels
 

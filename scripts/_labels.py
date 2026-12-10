@@ -299,6 +299,8 @@ def _llm_gold(llms: list[dict], task: str) -> Gold | None:
 # the paper's relevance gold (see resolve_tag_set).
 _TIER_OF_SOURCE = {"human": "human", "llm-consensus": "llm", "llm-single": "llm", "legacy": "legacy"}
 TIERS = ("human", "llm", "legacy")
+# Kinds of gold that eval metrics are reported on separately (ResolvedSet.tier_aids).
+GOLD_KINDS = ("human", "llm")
 
 
 def resolve_gold(
@@ -410,9 +412,25 @@ class ResolvedSet:
         if not judges:
             return None
         names = ", ".join(f"{jid} under rubric {rs}" if rs else f"{jid} (no rubric recorded)" for jid, rs in judges)
-        n_human = sum(1 for g in self.gold.values() if g.source == "human")
-        human = f" ({n_human} papers have human gold)" if n_human else ""
+        n_human = len(self.tier_aids()["human"])
+        human = (f" on LLM gold; the {n_human} paper(s) with human gold are scored separately" if n_human else "")
         return f"agreement with judge {names}, not accuracy{human}"
+
+    def tier_aids(self) -> dict[str, list[str]]:
+        """The scorable papers by kind of gold: `human`, or `llm` (recorded
+        judges and legacy labels). Metrics on the two never pool: human
+        gold measures accuracy against people, LLM gold agreement with a
+        judge."""
+        out: dict[str, list[str]] = {t: [] for t in GOLD_KINDS}
+        for aid, g in self.gold.items():
+            out["human" if g.source == "human" else "llm"].append(aid)
+        return out
+
+    @property
+    def mixed(self) -> bool:
+        """True when the gold has both human and LLM labels, so metrics must
+        be reported per kind of gold."""
+        return all(self.tier_aids().values())
 
     def contested_tag_count(self) -> int:
         return sum(len(g.contested_tags) for g in self.gold.values())
@@ -637,6 +655,12 @@ def rubric_sections(path: Path = RUBRIC_PATH) -> dict[str, str]:
     if heading is not None:
         sections[heading] = "\n".join(body).strip()
     return sections
+
+
+def latest_human_annotations(group: list[dict]) -> list[dict]:
+    """Each human's latest annotation in one (paper, task) group: the
+    judgments that vote on its human gold."""
+    return _latest_per_human([a for a in group if a["labeller"]["kind"] == "human"])
 
 
 def latest_judge_annotations(group: list[dict]) -> list[dict]:

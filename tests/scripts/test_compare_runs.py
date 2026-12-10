@@ -407,3 +407,17 @@ def test_run_live_same_prompt_compares_repeats(tmp_path, monkeypatch):
     a, b, noise = compare_runs.run_live(_live_args(live=["A", "B"]), LlmCache(tmp_path), ["a", "b"])
     assert len(calls) == 4  # one prompt, repeats raised to 2
     assert a.label.endswith("r0") and b.label.endswith("r1") and noise is None
+
+
+def test_mixed_gold_refused_only_on_compared_papers():
+    from _labels import make_annotation, resolve_set
+    from compare_runs import mixed_gold_message
+
+    a1, a2 = "https://arxiv.org/abs/2601.00001", "https://arxiv.org/abs/2601.00002"
+    def judge(aid):
+        return make_annotation(aid, "relevant", True, kind="llm", labeller_id="m", run_id="r", prompt_sha="p",
+                               rubric_sha="s")
+    anns = [judge(a1), judge(a2), make_annotation(a2, "relevant", False, kind="human", labeller_id="x", run_id="h")]
+    rs = resolve_set([a1, a2], anns, "relevant")
+    assert rs.mixed and not rs.restrict({a1}).mixed
+    assert "1 human and 1 LLM" in mixed_gold_message(rs)

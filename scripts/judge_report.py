@@ -14,6 +14,10 @@ Sections:
 3. Canary (evals/sets/canary.json): the judge's verdict against each
    paper's stratum. It must be 100%.
 4. How often the judge flags papers as borderline.
+5. Judge vs human, per task: Cohen's kappa, a confusion table and every
+   disagreement with both sides' rationales. It turns on once a task has
+   --min-human (default 30) papers with human gold; until then it only
+   counts them.
 
 Exits 2 if any judged canary paper misses its stratum, so a canary
 failure can gate a script; 1 if this judge version has no annotations.
@@ -42,6 +46,7 @@ from _labels import (  # noqa: E402
     SETS_DIR,
     index_annotations,
     is_legacy,
+    latest_human_annotations,
     load_annotations,
     load_set,
     resolve_gold,
@@ -176,6 +181,82 @@ def check_canary(index: dict, canary: dict) -> CanaryResult:
     return out
 
 
+@dataclass
+class HumanComparison:
+    """Human gold (tier human) against this judge's gold (tier llm) on the
+    papers both labelled, for one task."""
+
+    task: str
+    n_human: int = 0  # papers with scorable human gold
+    human_contested: list[str] = field(default_factory=list)  # humans tied
+    judge_contested: list[str] = field(default_factory=list)  # judge samples split
+    no_judge: list[str] = field(default_factory=list)  # human gold, no judge label
+    judge_not_relevant: list[str] = field(default_factory=list)  # tags: the judge gave none to compare
+    pairs: dict[str, tuple[bool, bool]] = field(default_factory=dict)  # relevance: aid -> (human, judge)
+    phrase_pairs: list[tuple[bool, bool]] = field(default_factory=list)  # tags: per (paper, phrase)
+    tag_diffs: dict[str, list[str]] = field(default_factory=dict)  # tags: aid -> differing phrases
+
+    @property
+    def kappa(self) -> float | None:
+        return cohen_kappa(list(self.pairs.values()) if self.task == "relevant" else self.phrase_pairs)
+
+    def confusion(self) -> dict[tuple[bool, bool], int]:
+        """(human, judge) -> count."""
+        pairs = self.pairs.values() if self.task == "relevant" else self.phrase_pairs
+        out = {(h, j): 0 for h in (True, False) for j in (True, False)}
+        for p in pairs:
+            out[p] += 1
+        return out
+
+    @property
+    def disagreements(self) -> list[str]:
+        return [aid for aid, (h, j) in self.pairs.items() if h != j]
+
+
+def compare_with_humans(index: dict, aids: list[str], task: str) -> HumanComparison:
+    """`index` must hold the human annotations plus this judge version's.
+    For tags, a paper counts only when the humans' relevance gold is
+    "relevant" (as in resolve_tag_set), and is compared only when the judge
+    calls it relevant too, on the phrases both reviewed."""
+    out = HumanComparison(task)
+    for aid in aids:
+        if task == "tags":
+            human_rel = resolve_gold(index, aid, "relevant", "prefer-human", tier="human")
+            if human_rel is None or human_rel.contested or human_rel.value is not True:
+                continue  # the humans' paper has no tags to score
+        human = resolve_gold(index, aid, task, "prefer-human", tier="human")
+        if human is None:
+            continue
+        if human.contested:
+            out.human_contested.append(aid)
+            continue
+        out.n_human += 1
+        judge = resolve_gold(index, aid, task, "llm-only", tier="llm")
+        if task == "tags":
+            judge_rel = resolve_gold(index, aid, "relevant", "llm-only", tier="llm")
+            if judge_rel is not None and judge_rel.contested:
+                out.judge_contested.append(aid)
+                continue
+            if judge_rel is not None and judge_rel.value is False:
+                out.judge_not_relevant.append(aid)  # the judge gave no tags to compare with
+                continue
+        if judge is None:
+            out.no_judge.append(aid)
+            continue
+        if judge.contested:
+            out.judge_contested.append(aid)
+            continue
+        if task == "relevant":
+            out.pairs[aid] = (human.value, judge.value)
+            continue
+        shared = sorted(set(human.value) & set(judge.value))
+        out.phrase_pairs += [(human.value[p], judge.value[p]) for p in shared]
+        diff = [p for p in shared if human.value[p] != judge.value[p]]
+        if diff:
+            out.tag_diffs[aid] = diff
+    return out
+
+
 # --- printing --------------------------------------------------------------------
 
 
@@ -195,6 +276,43 @@ def _print_rationales(judge_index: dict, aid: str) -> None:
         print(f"      judge ({verdict}{flag}):\n{body}")
 
 
+def print_human_section(hc: HumanComparison, index: dict, judge_index: dict, titles: dict[str, str],
+                        min_human: int) -> None:
+    label = "relevance" if hc.task == "relevant" else "tags"
+    extra = (f"; {len(hc.human_contested)} more where humans are tied" if hc.human_contested else "")
+    if hc.n_human < min_human:
+        print(f"  {label}: {hc.n_human} paper(s) with human gold{extra}; this section turns on at {min_human}.")
+        return
+    kappa = "undefined" if hc.kappa is None else f"{hc.kappa:.3f}"
+    conf = hc.confusion()
+    n = sum(conf.values())
+    unit = "papers" if hc.task == "relevant" else "phrase decisions"
+    agree = (conf[(True, True)] + conf[(False, False)]) / n if n else None
+    print(f"  {label}: {hc.n_human} papers with human gold{extra}; compared on {n} {unit}: "
+          f"agreement {_pct(agree)}, kappa {kappa}")
+    if hc.judge_contested or hc.no_judge or hc.judge_not_relevant:
+        print(f"    not compared: {len(hc.judge_contested)} judge-contested, {len(hc.no_judge)} not judged by this "
+              f"version" + (f", {len(hc.judge_not_relevant)} the judge calls not relevant (no tags)"
+                            if hc.judge_not_relevant else ""))
+    print(f"    {'':18}{'judge yes':>10}{'judge no':>10}")
+    for h, name in ((True, "human yes"), (False, "human no")):
+        print(f"    {name:18}{conf[(h, True)]:>10}{conf[(h, False)]:>10}")
+    if hc.task == "relevant" and hc.disagreements:
+        print("    Disagreements (who is right under the rubric? a wrong judge or an unclear rubric?):")
+        for aid in hc.disagreements:
+            h, _ = hc.pairs[aid]
+            print(f"    {_short(aid)}  human={'relevant' if h else 'not relevant'}  {titles.get(aid, '')}")
+            humans = [a for a in index.get((aid, "relevant"), []) if a["labeller"]["kind"] == "human"]
+            for a in latest_human_annotations(humans):
+                verdict = "relevant" if a["value"] else "not relevant"
+                body = textwrap.fill(a["rationale"] or "(no note)", width=100, initial_indent="        ",
+                                     subsequent_indent="        ")
+                print(f"      human {a['labeller']['id']} ({verdict}):\n{body}")
+            _print_rationales(judge_index, aid)
+    for aid, diff in hc.tag_diffs.items():
+        print(f"    tags  {_short(aid)}  differ on: {', '.join(diff)}")
+
+
 def all_titles() -> dict[str, str]:
     titles: dict[str, str] = {}
     for path in sorted(SETS_DIR.glob("*.json")):
@@ -209,6 +327,8 @@ def main() -> int:
     ap.add_argument("--rubric-sha", default=rubric_sha(), help="Rubric version ('any': every version; gold-based sections use the newest)")
     ap.add_argument("--set", action="append", dest="sets", metavar="NAME",
                     help="Only papers in these eval sets (repeatable; default: every paper the judge labelled)")
+    ap.add_argument("--min-human", type=int, default=30, metavar="N",
+                    help="Papers with human gold a task needs before the judge-vs-human section reports on it")
     args = ap.parse_args()
     psha = None if args.prompt_sha == "any" else args.prompt_sha
     rsha = None if args.rubric_sha == "any" else args.rubric_sha
@@ -283,6 +403,14 @@ def main() -> int:
     print(f"\n{BLUE}4. Borderline{RESET}")
     print(f"  {len(border)}/{n_rel} judgments ({_pct(len(border) / n_rel)}) flagged borderline, "
           f"on {len(border_papers)} papers")
+    print(f"\n{BLUE}5. Judge vs human{RESET} (human gold vs this judge version's gold)")
+    humans = [a for a in annotations if a["labeller"]["kind"] == "human" and (keep is None or a["aid"] in keep)]
+    human_index = index_annotations(humans + judge)
+    human_aids = list(dict.fromkeys(a["aid"] for a in humans))
+    for task in ("relevant", "tags"):
+        print_human_section(compare_with_humans(human_index, human_aids, task), human_index, judge_index, titles,
+                            args.min_human)
+
     if not canary_ok:
         print(f"\n{YELLOW}judge report:{RESET} canary misses: the judge or the rubric needs a look (exit 2).")
         return 2
