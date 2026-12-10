@@ -236,3 +236,109 @@ def test_limit_and_bad_handle(env):
 def test_tests_never_touch_the_real_store(env):
     store, _, _ = env
     assert store.resolve() != ANNOTATIONS_PATH.resolve()
+
+
+# --- CSV export / import -----------------------------------------------------------
+
+
+def csv_run(env, *extra):
+    return run(env, [], *extra)
+
+
+def fill(path: Path, answers: dict[str, dict[str, str]]) -> None:
+    """Fill a CSV's answer columns the way an expert would, in a copy."""
+    import csv
+
+    with path.open(encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        fields, rows = reader.fieldnames, list(reader)
+    for r in rows:
+        r.update(answers.get(r["aid"], {}))
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def human_lines(store):
+    return [a for a in load_annotations(store) if a["labeller"]["kind"] == "human"]
+
+
+def test_export_is_blind_and_complete(env, tmp_path):
+    out = tmp_path / "bob.csv"
+    rc, s = csv_run(env, "--export-csv", str(out))
+    assert rc == 0
+    text = out.read_text(encoding="utf-8")
+    assert JUDGE_TEXT not in text and "judge says so" not in text
+    import csv
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert [r["aid"] for r in rows] == [P2, P1, P3]  # queue order
+    assert rows[0]["bucket"] == "contested" and rows[0]["abstract"] == "Abstract two."
+    assert all(r["relevant"] == r["tags"] == "" for r in rows)
+    instr = (tmp_path / "bob.instructions.md").read_text(encoding="utf-8")
+    assert "Grey-zone rulings" in instr and f"1. **{TAXONOMY[0]}**" in instr and JUDGE_TEXT not in instr
+
+
+def test_csv_round_trip_and_idempotent_import(env, tmp_path):
+    store, _, _ = env
+    out = tmp_path / "bob.csv"
+    csv_run(env, "--export-csv", str(out))
+    fill(out, {P1: {"relevant": "y", "borderline": "y", "tags": f"2; {TAXONOMY[3].upper()}", "notes": "a note"},
+               P2: {"relevant": "N"}})  # P3 left blank: not reviewed
+    rc, s = csv_run(env, "--import-csv", str(out))
+    assert rc == 0, s.text
+    mine = human_lines(store)
+    assert [(a["aid"], a["task"]) for a in mine] == [(P2, "relevant"), (P1, "relevant"), (P1, "tags")]  # row order
+    p2, rel, tags = mine
+    assert (rel["value"], rel["borderline"], rel["rationale"]) == (True, True, "a note")
+    assert [p for p, v in tags["value"].items() if v] == [TAXONOMY[1], TAXONOMY[3]]
+    assert (p2["value"], p2["borderline"]) == (False, False)
+    assert rel["labeller"]["run_id"].startswith("csv-alice-") and rel["labeller"]["rubric_sha"] == rl.Rubric.load().sha
+
+    # Re-importing the same file writes nothing.
+    before = store.read_bytes()
+    rc, s = csv_run(env, "--import-csv", str(out))
+    assert rc == 0 and store.read_bytes() == before and "3 unchanged" in s.text
+
+    # A changed answer is appended as a newer judgment; the latest wins.
+    fill(out, {P2: {"relevant": "y", "tags": "none"}})
+    csv_run(env, "--import-csv", str(out))
+    g = resolve_set([P2], load_annotations(store), "relevant").gold[P2]
+    assert (g.value, g.source) == (True, "human")
+    assert len(human_lines(store)) == 5  # + P2 relevant, + P2 tags (all false)
+
+    # A fresh export leaves out what alice has now labelled.
+    again = tmp_path / "again.csv"
+    csv_run(env, "--export-csv", str(again))
+    import csv
+    assert [r["aid"] for r in csv.DictReader(again.open(encoding="utf-8"))] == [P3]
+
+
+@pytest.mark.parametrize("answers, message", [
+    ({aid(999): {"relevant": "y"}}, "not in the given set"),
+    ({P1: {"relevant": "y", "tags": f"{TAXONOMY[0]}; made-up tag"}}, "unknown tag 'made-up tag'"),
+    ({P1: {"relevant": "y", "tags": "12"}}, "unknown tag '12'"),
+    ({P1: {"relevant": "maybe"}}, "relevant must be y or n"),
+    ({P1: {"relevant": "n", "tags": "1"}}, "tags given for a paper marked not relevant"),
+    ({P1: {"borderline": "y"}}, "'relevant' is blank"),
+])
+def test_import_rejects_bad_files_and_writes_nothing(env, tmp_path, answers, message):
+    store, _, _ = env
+    out = tmp_path / "bad.csv"
+    csv_run(env, "--export-csv", str(out))
+    if aid(999) in answers:  # an aid the export didn't contain
+        with out.open("a", encoding="utf-8") as f:
+            f.write(f"{aid(999)},random,t,a,,y,,,\n")
+    fill(out, {P2: {"relevant": "y"}, **answers})  # one good row too
+    before = store.read_bytes()
+    rc, s = csv_run(env, "--import-csv", str(out))
+    assert rc == 1 and message in s.text
+    assert store.read_bytes() == before
+
+
+def test_import_rejects_duplicate_rows(env, tmp_path):
+    store, _, _ = env
+    out = tmp_path / "dup.csv"
+    out.write_text(f"aid,relevant,borderline,tags,notes\n{P1},y,,,\n{P1},n,,,\n", encoding="utf-8")
+    rc, s = csv_run(env, "--import-csv", str(out))
+    assert rc == 1 and "more than once" in s.text and not human_lines(store)

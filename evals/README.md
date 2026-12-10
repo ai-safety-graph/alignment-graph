@@ -153,13 +153,35 @@ gold (relevant, prefer-human): 0 human, 50 legacy, 0 contested
 
 The run log records these counts, plus the judges behind the gold (`gold_judges`: labeller id and rubric_sha per task), so a metric always says what kind of label it was scored against. Against LLM labels, a metric measures agreement with the judge, not accuracy, and the eval scripts say so, e.g. `metrics below are agreement with judge claude-opus-5-5 under rubric be961369b4bb, not accuracy`.
 
-## Adding human labels
+## How to contribute labels
 
-`scripts/build_llm_eval_set.py` and `scripts/build_relevance_eval_set.py` sample papers and ask you y/n questions. Each answer is appended here as a `"kind": "human"` annotation:
+Human labels outrank every LLM label under the default `prefer-human` policy, so a few dozen careful ones go a long way. You need no ML background: you judge each paper from its title and abstract against `rubric.md`. Pick a handle (letters, digits, `.`, `_`, `-`) and use it every time; it is recorded on each label.
+
+**If you run the repo: `scripts/review_labels.py`.**
 
 ```
-python scripts/build_llm_eval_set.py --labeller <your-handle> --n 20
-python scripts/build_relevance_eval_set.py --labeller <your-handle> --n 20 --set relevance-human-v1
+python scripts/review_labels.py --labeller <handle>                          # the whole queue
+python scripts/review_labels.py --labeller <handle> --set borderline-v1 --limit 20
 ```
 
-`--set` also adds the papers you reviewed to that set, creating the set if needed. Papers you have already labelled are skipped. A human label on a paper that is already in a set (such as `llm-v1`) takes effect there straight away under `prefer-human`. Commit `evals/` afterwards.
+- **Blind.** Each paper shows the title, the abstract and the rubric's definition of relevance (`r` prints the general rules and grey-zone rulings). You answer relevant y/n, borderline y/N, the tags if relevant, and an optional note. Only after your answer is saved does it show what the judge said and why.
+- **Queue.** Papers come in this order, skipping any you have already judged: `contested` (the judge's samples disagree, or humans are tied), `classifier-split` (repeated classifier runs disagreed: `sets/review-split-v1.json`), `judge-borderline` (the judge flagged it), then `random`. Over all sets except the canary that is 8, 16, 216 and about 330 papers (2026-12-10). The first two buckets are the most informative labels per minute.
+- **Stopping.** `q`, Ctrl-C or Ctrl-D quit at any point. Every answer is written the moment you give it.
+- **Changing your mind.** `c` after the reveal records a new judgment, noted `[revised after seeing the judge]`. Nothing is ever edited: your latest judgment of a paper counts.
+- It reads titles and abstracts from the database (read-only; `--db` takes a DSN) and makes no API calls.
+
+**If you don't run the repo: a CSV.** A maintainer exports your queue, you fill in a spreadsheet, and the maintainer imports it:
+
+```
+python scripts/review_labels.py --labeller <handle> --limit 50 --export-csv <handle>.csv
+#   -> <handle>.csv and <handle>.instructions.md (rubric + numbered tags); send both
+python scripts/review_labels.py --labeller <handle> --import-csv <handle>.csv
+```
+
+- The CSV holds `aid, bucket, title, abstract, rubric_sha` and four columns to fill: `relevant` (y/n; blank skips the paper), `borderline` (y or blank), `tags` (tag numbers or exact phrases separated by `;`, or `none`; only when relevant) and `notes`. It contains no judge output.
+- Import checks every row first: each aid must be in the given sets (`--set`, default every set but the canary), each tag must be a taxonomy tag, and answers must be well formed. Any error rejects the whole file and writes nothing.
+- Import is idempotent. Importing the same file twice writes nothing; a changed answer is appended as a newer judgment.
+
+**After either route,** commit `evals/labels/annotations.jsonl`. A human label takes effect in every set that holds the paper, at once, under `prefer-human`.
+
+**Older builders.** `scripts/build_llm_eval_set.py` and `scripts/build_relevance_eval_set.py` also write human labels, on papers sampled fresh from the database rather than on the eval sets (`--labeller <handle> --n 20 [--set <name>]`). `--set` adds the papers you reviewed to that set.
