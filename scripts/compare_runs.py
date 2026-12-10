@@ -265,16 +265,22 @@ def load_variant(ref: str, repo: Path = REPO_ROOT):
     name = "aisafety_pipeline._llm_variant_" + re.sub(r"\W", "_", ref)
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
         f.write(out.stdout)
-    spec = importlib.util.spec_from_file_location(name, f.name)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec = importlib.util.spec_from_file_location(name, f.name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
     return module
 
 
 def variant_sha(module) -> str:
     """The prompt version a variant actually sends, computed with today's
-    prompt_sha() so refs from before PROMPT_SHA existed get one too."""
+    prompt_sha() so refs from before PROMPT_SHA existed get one too. Like
+    PROMPT_SHA it covers the system prompt and response schema only: a
+    ref that changes just the user message or request parameters gets the
+    same sha, and is treated as the same prompt."""
     from aisafety_pipeline.llm_classify import prompt_sha
     return prompt_sha(module.SYSTEM_PROMPT, module._RESPONSE_JSON_SCHEMA)
 
@@ -635,7 +641,11 @@ def main(argv: list[str] | None = None) -> int:
         noise = compare(*noise_arms, gold, **boot)
         print_report(*noise_arms, noise, title="noise floor (same prompt vs itself)")
     else:
-        print(f"\n{YELLOW}compare:{RESET} no noise floor: pass --noise C D, or cache two repeats for this set.")
+        if args.live and a.meta.get("prompt_sha") == b.meta.get("prompt_sha"):
+            print(f"\n{BLUE}compare:{RESET} both refs send the same prompt, so the comparison above is itself "
+                  "its noise floor.")
+        else:
+            print(f"\n{YELLOW}compare:{RESET} no noise floor: pass --noise C D, or cache two repeats for this set.")
     print(f"\n{GREEN}verdict{RESET}")
     for line in verdict_lines(rep, noise):
         print(f"  {line}")

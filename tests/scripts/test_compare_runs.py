@@ -331,7 +331,7 @@ _RESPONSE_JSON_SCHEMA = {{"name": "x", "schema": {{"properties": {{"reason": {{}
 '''
 
 
-def test_load_variant_from_git_ref(tmp_path):
+def test_load_variant_from_git_ref(tmp_path, monkeypatch):
     from aisafety_pipeline.llm_classify import prompt_sha
 
     def git(*a):
@@ -344,11 +344,21 @@ def test_load_variant_from_git_ref(tmp_path):
         path.write_text(FAKE_CLASSIFIER.format(v=v))
         git("add", ".")
         git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", v)
+    made = []
+    real_ntf = compare_runs.tempfile.NamedTemporaryFile
+
+    def spy(*a, **kw):
+        f = real_ntf(*a, **kw)
+        made.append(Path(f.name))
+        return f
+
+    monkeypatch.setattr(compare_runs.tempfile, "NamedTemporaryFile", spy)
     old = compare_runs.load_variant("HEAD~1", repo=tmp_path)
     new = compare_runs.load_variant("HEAD", repo=tmp_path)
     assert (old.SYSTEM_PROMPT, new.SYSTEM_PROMPT) == ("PROMPT-one", "PROMPT-two")
     assert compare_runs.variant_sha(old) == prompt_sha("PROMPT-one", old._RESPONSE_JSON_SCHEMA)
     assert compare_runs.variant_sha(old) != compare_runs.variant_sha(new)
+    assert len(made) == 2 and not any(f.exists() for f in made)  # temp sources are removed
     with pytest.raises(CompareError, match="git show failed"):
         compare_runs.load_variant("no-such-ref", repo=tmp_path)
 
