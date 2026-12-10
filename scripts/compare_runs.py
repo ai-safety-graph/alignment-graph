@@ -376,7 +376,9 @@ def default_noise(a: Arm, b: Arm, cache: LlmCache, aids: list[str], *, model: st
     for arm in (a, b):
         if arm.meta.get("model") != model or arm.meta.get("prompt_sha") != sha:
             return None
-    common = sorted(set(a.verdicts) & set(b.verdicts))
+    # Count a review policy's queue as scored: those are exactly the papers
+    # whose repeats disagree, so leaving them out would zero the floor.
+    common = sorted((set(a.verdicts) | set(a.needs_review)) & (set(b.verdicts) | set(b.needs_review)))
     c0, c1 = (arm_from_cache(cache, common, model=model, sha=sha, label=f"cache:{r}", repeat=r) for r in (0, 1))
     if not common or c0.meta["missing"] or c1.meta["missing"]:
         return None

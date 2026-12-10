@@ -307,3 +307,12 @@ def test_default_noise_needs_matching_prompt_and_full_repeats(tmp_path):
     assert default_noise(other, b, c, ["a", "b"], model=M, sha=S) is None
     with_c = Arm("x", {"a": True, "c": True}, meta=meta)
     assert default_noise(with_c, with_c, c, ["a", "c"], model=M, sha=S) is None  # c lacks repeat 1
+
+
+def test_default_noise_includes_the_review_queue(tmp_path):
+    c = _cache(tmp_path, {"a": [True, False], "b": [True, True]})
+    meta = {"model": M, "prompt_sha": S}
+    single = Arm("policy:single", {"a": True, "b": True}, meta=meta)
+    review = Arm("policy:review2", {"b": True}, needs_review=["a"], meta=meta)
+    c0, c1 = default_noise(single, review, c, ["a", "b"], model=M, sha=S)
+    assert c0.verdicts["a"] != c1.verdicts["a"]  # the disagreeing paper is in the floor
