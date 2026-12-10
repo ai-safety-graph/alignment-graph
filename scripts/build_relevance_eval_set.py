@@ -47,6 +47,7 @@ from _labels import (  # noqa: E402
     make_annotation,
     now_ts,
 )
+from _sampling import stratified_sample  # noqa: E402
 
 from aisafety_pipeline.db import connect  # noqa: E402
 
@@ -71,31 +72,6 @@ def prompt_yes_no(prompt: str) -> bool | None:
         if ans in ("s", "skip"):
             return None
         print("  please answer y, n, or s (skip)")
-
-
-def stratified_sample(rows: list[dict], n: int, rng: random.Random) -> list[dict]:
-    """Split candidates into (regex_hit, stage2_keep) strata and sample
-    roughly evenly across them, so the eval set isn't dominated by
-    whichever stratum happens to be largest (usually regex_hit=1,
-    stage2_keep=1) -- borderline/rejected papers are exactly the ones
-    that best distinguish filtering methods from each other.
-    """
-    strata: dict[tuple, list[dict]] = {}
-    for r in rows:
-        key = (bool(r["ai_regex_hit"]), bool(r["ai_stage2_keep"]))
-        strata.setdefault(key, []).append(r)
-    for group in strata.values():
-        rng.shuffle(group)
-
-    out: list[dict] = []
-    keys = list(strata.keys())
-    i = 0
-    while len(out) < n and any(strata.values()):
-        key = keys[i % len(keys)]
-        if strata[key]:
-            out.append(strata[key].pop())
-        i += 1
-    return out
 
 
 def main() -> int:
