@@ -164,9 +164,9 @@ python scripts/review_labels.py --labeller <handle>                          # t
 python scripts/review_labels.py --labeller <handle> --set borderline-v1 --limit 20
 ```
 
-- **Blind.** Each paper shows the title, the abstract and the rubric's definition of relevance (`r` prints the general rules and grey-zone rulings). You answer relevant y/n, borderline y/N, the tags if relevant, and an optional note. Only after your answer is saved does it show what the judge said and why.
+- **Blind.** Each paper shows the title, the abstract and the rubric's definition of relevance (`r` prints the general rules and grey-zone rulings). You answer relevant y/n, borderline y/N, the tags if relevant, and an optional note. Only after your answer is saved does it show what the judge said and why, and which queue bucket the paper came from (the bucket says what the judge did, so it stays hidden until then).
 - **Queue.** Papers come in this order, skipping any you have already judged: `contested` (the judge's samples disagree, or humans are tied), `classifier-split` (repeated classifier runs disagreed: `sets/review-split-v1.json`), `judge-borderline` (the judge flagged it), then `random`. Over all sets except the canary that is 8, 16, 216 and about 330 papers (2026-12-10). The first two buckets are the most informative labels per minute.
-- **Stopping.** `q`, Ctrl-C or Ctrl-D quit at any point. Every answer is written the moment you give it.
+- **Stopping.** `q`, Ctrl-C or Ctrl-D quit at any point. Each paper is written as soon as you answer its last question, so every finished paper is kept; quitting at the note prompt saves the current paper first.
 - **Changing your mind.** `c` after the reveal records a new judgment, noted `[revised after seeing the judge]`. Nothing is ever edited: your latest judgment of a paper counts.
 - It reads titles and abstracts from the database (read-only; `--db` takes a DSN) and makes no API calls.
 
@@ -178,8 +178,8 @@ python scripts/review_labels.py --labeller <handle> --limit 50 --export-csv <han
 python scripts/review_labels.py --labeller <handle> --import-csv <handle>.csv
 ```
 
-- The CSV holds `aid, bucket, title, abstract, rubric_sha` and four columns to fill: `relevant` (y/n; blank skips the paper), `borderline` (y or blank), `tags` (tag numbers or exact phrases separated by `;`, or `none`; only when relevant) and `notes`. It contains no judge output.
-- Import checks every row first: each aid must be in the given sets (`--set`, default every set but the canary), each tag must be a taxonomy tag, and answers must be well formed. Any error rejects the whole file and writes nothing.
+- The CSV (UTF-8 with a byte-order mark, for Excel) holds `aid, title, abstract, rubric_sha` and four columns to fill: `relevant` (y/n; blank skips the paper), `borderline` (y or blank), `tags` (tag numbers or exact phrases separated by `;`, or `none`; only when relevant) and `notes`. It contains no judge output and no queue buckets. Save it back as "CSV UTF-8".
+- Import checks every row first: each aid must be in the given sets (`--set`, default every set but the canary), each tag must be a taxonomy tag, answers must be well formed, and `rubric_sha` must still be a 12-character hex version. Empty rows are ignored. Any error rejects the whole file and writes nothing.
 - Import is idempotent. Importing the same file twice writes nothing; a changed answer is appended as a newer judgment.
 
 **After either route,** commit `evals/labels/annotations.jsonl`. A human label takes effect in every set that holds the paper, at once, under `prefer-human`.

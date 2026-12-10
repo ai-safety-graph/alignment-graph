@@ -249,12 +249,12 @@ def fill(path: Path, answers: dict[str, dict[str, str]]) -> None:
     """Fill a CSV's answer columns the way an expert would, in a copy."""
     import csv
 
-    with path.open(encoding="utf-8", newline="") as f:
+    with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fields, rows = reader.fieldnames, list(reader)
     for r in rows:
         r.update(answers.get(r["aid"], {}))
-    with path.open("w", encoding="utf-8", newline="") as f:
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
@@ -268,12 +268,14 @@ def test_export_is_blind_and_complete(env, tmp_path):
     out = tmp_path / "bob.csv"
     rc, s = csv_run(env, "--export-csv", str(out))
     assert rc == 0
-    text = out.read_text(encoding="utf-8")
+    text = out.read_text(encoding="utf-8-sig")
+    assert out.read_bytes().startswith(b"\xef\xbb\xbf")  # BOM, for Excel
     assert JUDGE_TEXT not in text and "judge says so" not in text
+    assert "contested" not in text and "bucket" not in text  # no hint of what the judge did
     import csv
-    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    rows = list(csv.DictReader(out.open(encoding="utf-8-sig")))
     assert [r["aid"] for r in rows] == [P2, P1, P3]  # queue order
-    assert rows[0]["bucket"] == "contested" and rows[0]["abstract"] == "Abstract two."
+    assert rows[0]["abstract"] == "Abstract two."
     assert all(r["relevant"] == r["tags"] == "" for r in rows)
     instr = (tmp_path / "bob.instructions.md").read_text(encoding="utf-8")
     assert "Grey-zone rulings" in instr and f"1. **{TAXONOMY[0]}**" in instr and JUDGE_TEXT not in instr
@@ -311,7 +313,7 @@ def test_csv_round_trip_and_idempotent_import(env, tmp_path):
     again = tmp_path / "again.csv"
     csv_run(env, "--export-csv", str(again))
     import csv
-    assert [r["aid"] for r in csv.DictReader(again.open(encoding="utf-8"))] == [P3]
+    assert [r["aid"] for r in csv.DictReader(again.open(encoding="utf-8-sig"))] == [P3]
 
 
 @pytest.mark.parametrize("answers, message", [
@@ -321,6 +323,7 @@ def test_csv_round_trip_and_idempotent_import(env, tmp_path):
     ({P1: {"relevant": "maybe"}}, "relevant must be y or n"),
     ({P1: {"relevant": "n", "tags": "1"}}, "tags given for a paper marked not relevant"),
     ({P1: {"borderline": "y"}}, "'relevant' is blank"),
+    ({P1: {"relevant": "y", "rubric_sha": "8.61E+11"}}, "not a 12-character hex rubric version"),
 ])
 def test_import_rejects_bad_files_and_writes_nothing(env, tmp_path, answers, message):
     store, _, _ = env
@@ -328,12 +331,23 @@ def test_import_rejects_bad_files_and_writes_nothing(env, tmp_path, answers, mes
     csv_run(env, "--export-csv", str(out))
     if aid(999) in answers:  # an aid the export didn't contain
         with out.open("a", encoding="utf-8") as f:
-            f.write(f"{aid(999)},random,t,a,,y,,,\n")
+            f.write(f"{aid(999)},t,a,,y,,,\n")
     fill(out, {P2: {"relevant": "y"}, **answers})  # one good row too
     before = store.read_bytes()
     rc, s = csv_run(env, "--import-csv", str(out))
     assert rc == 1 and message in s.text
     assert store.read_bytes() == before
+
+
+def test_import_skips_empty_rows_and_rejects_non_utf8(env, tmp_path):
+    store, _, _ = env
+    out = tmp_path / "x.csv"
+    out.write_text(f"aid,relevant,borderline,tags,notes\n{P1},y,,,\n,,,,\n", encoding="utf-8")
+    rc, s = csv_run(env, "--import-csv", str(out))
+    assert rc == 0 and [a["aid"] for a in human_lines(store)] == [P1]
+    out.write_bytes(f"aid,relevant,borderline,tags,notes\n{P2},y,,,caf\xe9\n".encode("cp1252"))
+    rc, s = csv_run(env, "--import-csv", str(out))
+    assert rc == 1 and "not UTF-8" in s.text and [a["aid"] for a in human_lines(store)] == [P1]
 
 
 def test_import_rejects_duplicate_rows(env, tmp_path):

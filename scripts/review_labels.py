@@ -338,7 +338,12 @@ def import_csv(path: Path, args, annotations: list[dict], set_names: list[str], 
     data = path.read_bytes()
     allowed = {aid for name in set_names for aid in load_set(name)["aids"]}
     try:
-        rows = read_csv(data.decode("utf-8-sig"), allowed_aids=allowed, taxonomy=list(TAXONOMY))
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        print_fn(f"{YELLOW}import:{RESET} {path} is not UTF-8 (save it as \"CSV UTF-8\"); nothing written.")
+        return 1
+    try:
+        rows = read_csv(text, allowed_aids=allowed, taxonomy=list(TAXONOMY))
     except CsvImportError as exc:
         print_fn(f"{YELLOW}import:{RESET} {path} rejected, nothing written:")
         for e in exc.errors:

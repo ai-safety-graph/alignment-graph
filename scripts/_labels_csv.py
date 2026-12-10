@@ -4,14 +4,20 @@ CSV export and import of human labels, for experts who won't run the repo
 
 The CSV has one row per paper:
 
-    aid, bucket, title, abstract, rubric_sha, relevant, borderline, tags, notes
+    aid, title, abstract, rubric_sha, relevant, borderline, tags, notes
 
-The first five columns are filled on export; the expert fills the last
+The first four columns are filled on export; the expert fills the last
 four. A sidecar `<file>.instructions.md` carries the rubric's relevance
 section and the numbered tag list. The export is blind: it holds no judge
-or classifier output.
+or classifier output, and not the queue bucket either, since "contested"
+or "judge-borderline" would say what the judge did. It is written as
+UTF-8 with a byte-order mark, so Excel shows accents correctly.
 
 Answers:
+A row with every cell blank (a spreadsheet's trailing empty row) is
+ignored. A file that isn't UTF-8 is rejected with a message: save it as
+"CSV UTF-8".
+
 - relevant: y / n (also yes, no, true, false, 1, 0). Blank = not reviewed;
   the row is skipped, and its other answer columns must be blank too.
 - borderline: y / n, blank = n.
@@ -31,15 +37,17 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from _labels import index_annotations, make_annotation, parse_ts
 
-COLUMNS = ("aid", "bucket", "title", "abstract", "rubric_sha", "relevant", "borderline", "tags", "notes")
+COLUMNS = ("aid", "title", "abstract", "rubric_sha", "relevant", "borderline", "tags", "notes")
 ANSWER_COLUMNS = ("relevant", "borderline", "tags", "notes")
 _YES = {"y", "yes", "true", "1"}
 _NO = {"n", "no", "false", "0"}
+_RUBRIC_SHA = re.compile(r"[0-9a-f]{12}")
 
 
 class CsvImportError(ValueError):
@@ -56,7 +64,7 @@ def export_csv(path: Path, rows: list[dict], *, instructions: str) -> int:
     """Write `rows` (dicts with aid, bucket, title, abstract, rubric_sha)
     with blank answer columns, plus the instructions sidecar."""
     path = Path(path)
-    with path.open("w", encoding="utf-8", newline="") as f:
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=COLUMNS)
         w.writeheader()
         for r in rows:
@@ -116,6 +124,8 @@ def read_csv(text: str, *, allowed_aids: set[str], taxonomy: list[str]) -> list[
     rows: list[Row] = []
     seen: set[str] = set()
     for lineno, raw in enumerate(reader, 2):
+        if not any((v or "").strip() for v in raw.values() if isinstance(v, str)):
+            continue  # an empty row, e.g. a spreadsheet's trailing one
         cell = {k: (raw.get(k) or "").strip() for k in ("aid", "rubric_sha", *ANSWER_COLUMNS)}
         where = f"line {lineno}"
         aid = cell["aid"]
@@ -147,6 +157,10 @@ def read_csv(text: str, *, allowed_aids: set[str], taxonomy: list[str]) -> list[
             continue
         if tags is not None and not relevant:
             errors.append(f"{where}: tags given for a paper marked not relevant")
+            continue
+        if cell["rubric_sha"] and not _RUBRIC_SHA.fullmatch(cell["rubric_sha"]):
+            # A spreadsheet may have turned the hash into a number.
+            errors.append(f"{where}: rubric_sha {cell['rubric_sha']!r} is not a 12-character hex rubric version")
             continue
         rows.append(Row(aid, relevant, borderline, tags, cell["notes"], cell["rubric_sha"] or None))
     if errors:
