@@ -19,6 +19,13 @@ Sections:
    --min-human (default 30) papers with human gold; until then it only
    counts them.
 
+--vs-confidence adds a $0 check from data/eval_runs.jsonl: on each set's
+latest stored and latest live classifier run, does the judge's
+borderline flag line up with the classifier's own low confidence
+(< --conf-threshold, default 0.9)? It prints the 2x2 table, kappa, the
+AUROC of (1 - confidence) for predicting the judge's flag, and the
+classifier's error rate in each cell.
+
 Exits 2 if any judged canary paper misses its stratum, so a canary
 failure can gate a script; 1 if this judge version has no annotations.
 
@@ -34,6 +41,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import textwrap
 from dataclasses import dataclass, field
@@ -41,12 +49,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from _eval_common import BLUE, GREEN, RESET, YELLOW, cohen_kappa  # noqa: E402
+from _eval_common import BLUE, GREEN, RESET, RUN_LOG_PATH, YELLOW, auroc, cohen_kappa  # noqa: E402
 from _labels import (  # noqa: E402
+    REPO_ROOT,
     SETS_DIR,
     index_annotations,
     is_legacy,
     latest_human_annotations,
+    latest_judge_annotations,
     load_annotations,
     load_set,
     resolve_gold,
@@ -54,6 +64,8 @@ from _labels import (  # noqa: E402
 )
 from judge_labels import JUDGE_MODEL, judge_prompt_sha  # noqa: E402
 
+# Sets the --vs-confidence check reads runs of (Session C/D).
+CONFIDENCE_SETS = ("random-relevant-v1", "random-rejected-v1", "borderline-v1")
 CANARY_EXPECTED = {"clear-safety": True, "clear-unrelated": False}
 
 
@@ -257,6 +269,68 @@ def compare_with_humans(index: dict, aids: list[str], task: str) -> HumanCompari
     return out
 
 
+@dataclass
+class ConfidenceCheck:
+    """Judge borderline flag vs classifier confidence on one run's papers."""
+
+    set_name: str
+    mode: str
+    ts: str
+    threshold: float
+    # aid -> (judge flagged borderline, classifier confidence, classifier wrong vs gold or None)
+    rows: dict[str, tuple[bool, float, bool | None]] = field(default_factory=dict)
+
+    def cells(self) -> dict[tuple[bool, bool], list[str]]:
+        """(judge borderline, low confidence) -> aids."""
+        out: dict[tuple[bool, bool], list[str]] = {(b, lo): [] for b in (True, False) for lo in (True, False)}
+        for aid, (b, conf, _) in self.rows.items():
+            out[(b, conf < self.threshold)].append(aid)
+        return out
+
+    @property
+    def kappa(self) -> float | None:
+        return cohen_kappa([(b, conf < self.threshold) for b, conf, _ in self.rows.values()])
+
+    @property
+    def auroc(self) -> float | None:
+        return auroc([1 - conf for _, conf, _ in self.rows.values()], [b for b, _, _ in self.rows.values()])
+
+    def error_rate(self, aids: list[str]) -> tuple[int, int]:
+        """(wrong, scored) among `aids` with a gold label."""
+        scored = [self.rows[a][2] for a in aids if self.rows[a][2] is not None]
+        return sum(scored), len(scored)
+
+
+def judge_flagged(index: dict, aid: str) -> bool | None:
+    """Whether the newest judge version flagged the paper borderline in any
+    sample; None if no recorded judge labelled it."""
+    anns = latest_judge_annotations(index.get((aid, "relevant"), []))
+    return any(a["borderline"] for a in anns) if anns else None
+
+
+def confidence_check(record: dict, index: dict, threshold: float) -> ConfidenceCheck:
+    out = ConfidenceCheck(record["eval_set"]["name"], record.get("mode", "?"), record["ts"], threshold)
+    for aid, pred in (record.get("predictions") or {}).items():
+        conf, flagged = pred.get("confidence"), judge_flagged(index, aid)
+        if conf is None or flagged is None:
+            continue
+        gold = resolve_gold(index, aid, "relevant")
+        wrong = None if gold is None or gold.contested else pred["relevant"] != gold.value
+        out.rows[aid] = (flagged, float(conf), wrong)
+    return out
+
+
+def latest_runs(records: list[dict], set_names: tuple[str, ...]) -> list[dict]:
+    """The latest schema-2 eval_llm_classify run per (set, mode) of `set_names`."""
+    latest: dict[tuple[str, str], dict] = {}
+    for r in records:
+        name = (r.get("eval_set") or {}).get("name")
+        if r.get("script") == "eval_llm_classify" and r.get("schema", 0) >= 2 and name in set_names \
+                and r.get("mode") in ("stored", "live") and r.get("limit") is None:
+            latest[(name, r["mode"])] = r
+    return [latest[k] for k in sorted(latest, key=lambda k: (set_names.index(k[0]), k[1] != "stored"))]
+
+
 # --- printing --------------------------------------------------------------------
 
 
@@ -313,6 +387,22 @@ def print_human_section(hc: HumanComparison, index: dict, judge_index: dict, tit
         print(f"    tags  {_short(aid)}  differ on: {', '.join(diff)}")
 
 
+def print_confidence_check(cc: ConfidenceCheck) -> None:
+    cells = cc.cells()
+    n = len(cc.rows)
+    kappa = "undefined" if cc.kappa is None else f"{cc.kappa:.3f}"
+    au = "n/a" if cc.auroc is None else f"{cc.auroc:.2f}"
+    print(f"  {cc.set_name} {cc.mode} ({cc.ts}), n={n}: kappa {kappa}, AUROC of low confidence for the flag {au}")
+    print(f"    {'':24}{'conf < ' + f'{cc.threshold:g}':>12}{'conf >= ' + f'{cc.threshold:g}':>13}")
+    for b, name in ((True, "judge borderline"), (False, "judge clear")):
+        cnt = [len(cells[(b, lo)]) for lo in (True, False)]
+        errs = []
+        for lo in (True, False):
+            wrong, scored = cc.error_rate(cells[(b, lo)])
+            errs.append(f"{wrong}/{scored}" if scored else "-")
+        print(f"    {name:24}{cnt[0]:>12}{cnt[1]:>13}    classifier errors {errs[0]:>6} | {errs[1]}")
+
+
 def all_titles() -> dict[str, str]:
     titles: dict[str, str] = {}
     for path in sorted(SETS_DIR.glob("*.json")):
@@ -327,6 +417,10 @@ def main() -> int:
     ap.add_argument("--rubric-sha", default=rubric_sha(), help="Rubric version ('any': every version; gold-based sections use the newest)")
     ap.add_argument("--set", action="append", dest="sets", metavar="NAME",
                     help="Only papers in these eval sets (repeatable; default: every paper the judge labelled)")
+    ap.add_argument("--vs-confidence", action="store_true",
+                    help="Also compare the judge's borderline flag with classifier confidence (data/eval_runs.jsonl)")
+    ap.add_argument("--conf-threshold", type=float, default=0.9, metavar="X",
+                    help="Classifier confidence below this counts as low (default 0.9)")
     ap.add_argument("--min-human", type=int, default=30, metavar="N",
                     help="Papers with human gold a task needs before the judge-vs-human section reports on it")
     args = ap.parse_args()
@@ -410,6 +504,18 @@ def main() -> int:
     for task in ("relevant", "tags"):
         print_human_section(compare_with_humans(human_index, human_aids, task), human_index, judge_index, titles,
                             args.min_human)
+
+    if args.vs_confidence:
+        print(f"\n{BLUE}6. Judge borderline vs classifier confidence{RESET} (run log; classifier errors vs gold)")
+        run_log = REPO_ROOT / RUN_LOG_PATH
+        records = ([json.loads(line) for line in run_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                   if run_log.exists() else [])
+        full_index = index_annotations(annotations)
+        runs = latest_runs(records, CONFIDENCE_SETS)
+        if not runs:
+            print(f"  no eval_llm_classify runs of {', '.join(CONFIDENCE_SETS)} in {RUN_LOG_PATH}")
+        for r in runs:
+            print_confidence_check(confidence_check(r, full_index, args.conf_threshold))
 
     if not canary_ok:
         print(f"\n{YELLOW}judge report:{RESET} canary misses: the judge or the rubric needs a look (exit 2).")
