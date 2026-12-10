@@ -267,7 +267,9 @@ def main() -> int:
 
     conn = connect(args.db)
     try:
-        # The first statement of the transaction every query below runs in.
+        # Every query below runs in this one transaction (nothing commits). connect()
+        # already ran a SELECT in it, which is fine: Postgres refuses a switch to
+        # read-write after the first query, not a switch to read-only.
         conn.execute("SET TRANSACTION READ ONLY")
         built = {}
         for name in names:
