@@ -43,17 +43,32 @@ holds both repeats and arms A and B use that model and prompt. Gold comes from t
 labels; against LLM gold the metrics are agreement with the judge, not
 accuracy.
 
+Two prompt variants run live (--live REF_A REF_B): each REF is a git ref
+or `worktree`. The classifier module src/aisafety_pipeline/llm_classify.py
+is loaded as it is at that ref (the rest of the package, e.g. the taxonomy,
+comes from the working tree), and its prompt version is the sha of the
+prompt it actually builds. Papers are classified through the prediction
+cache, so only misses call the API; --dry-run prints the misses and the
+estimated cost and calls nothing. Arms are repeat 0 of each variant, and
+the noise floor is variant A's repeats 0 and 1 when --repeats >= 2. Two
+refs with the same prompt compare repeat 0 with repeat 1.
+
 Usage:
     python scripts/compare_runs.py --list
     python scripts/compare_runs.py --set random-relevant-v1 run:6 run:9
     python scripts/compare_runs.py --set random-relevant-v1 ab:stored ab:old --noise ab:new run:9
     python scripts/compare_runs.py --set borderline-v1 policy:single policy:review2
+    python scripts/compare_runs.py --set borderline-v1 --live main worktree --repeats 2 --dry-run
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import re
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,8 +91,9 @@ from _eval_common import (
     paired_bootstrap_ci,
 )
 from _labels import REPO_ROOT, ResolvedSet, load_annotations, resolve_set
-from _llm_cache import LlmCache
+from _llm_cache import EST_USD_PER_CALL, LlmCache, classify_with_cache, count_misses
 
+CLASSIFIER_PATH = "src/aisafety_pipeline/llm_classify.py"
 AB_FILE = REPO_ROOT / "data" / "prompt_compare" / "2026-12-07-reason-first.jsonl"
 POLICIES = {"single": 1, "agree2": 2, "majority3": 3, "review2": 2}  # name -> repeats needed
 ALPHA = 0.05
@@ -231,6 +247,109 @@ def build_arm(spec: str, *, set_name: str, set_sha: str, aids: list[str], record
             return arm_from_cache(cache, aids, model=model, sha=sha, label=spec, repeat=int(arg))
         return arm_from_cache(cache, aids, model=model, sha=sha, label=spec, policy=arg)
     raise CompareError(f"bad arm {spec!r}: kind must be run, cache, policy or ab")
+
+
+# --- live prompt variants -------------------------------------------------------
+
+
+def load_variant(ref: str, repo: Path = REPO_ROOT):
+    """The classifier module as it is at git `ref` (`worktree` = the file
+    on disk). Loaded inside the aisafety_pipeline package so its relative
+    imports resolve (to the working tree's config, db and taxonomy)."""
+    if ref == "worktree":
+        from aisafety_pipeline import llm_classify
+        return llm_classify
+    out = subprocess.run(["git", "show", f"{ref}:{CLASSIFIER_PATH}"], cwd=repo, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise CompareError(f"--live {ref}: git show failed: {out.stderr.strip()}")
+    name = "aisafety_pipeline._llm_variant_" + re.sub(r"\W", "_", ref)
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+        f.write(out.stdout)
+    try:
+        spec = importlib.util.spec_from_file_location(name, f.name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+    return module
+
+
+def variant_sha(module) -> str:
+    """The prompt version a variant actually sends, computed with today's
+    prompt_sha() so refs from before PROMPT_SHA existed get one too. Like
+    PROMPT_SHA it covers the system prompt and response schema only: a
+    ref that changes just the user message or request parameters gets the
+    same sha, and is treated as the same prompt."""
+    from aisafety_pipeline.llm_classify import prompt_sha
+    return prompt_sha(module.SYSTEM_PROMPT, module._RESPONSE_JSON_SCHEMA)
+
+
+def live_plan(cache: LlmCache, aids: list[str], variants: list[tuple[str, str]], *, model: str,
+              repeats: int) -> list[tuple[str, str, int]]:
+    """(ref, sha, cache misses) for each distinct prompt, in order."""
+    seen: dict[str, str] = {}
+    for ref, sha in variants:
+        seen.setdefault(sha, ref)
+    return [(ref, sha, count_misses(cache, aids, model=model, sha=sha, repeats=repeats)) for sha, ref in seen.items()]
+
+
+def fetch_texts(db: str | None, aids: list[str]) -> dict[str, tuple[str, str]]:
+    from aisafety_pipeline.db import connect
+    conn = connect(db)
+    try:
+        rows = conn.execute("SELECT id, title, summary FROM papers WHERE id = ANY(%s)", (aids,)).fetchall()
+    finally:
+        conn.close()
+    return {r["id"]: (r["title"], r["summary"] or "") for r in rows}
+
+
+def run_live(args, cache: LlmCache, aids: list[str]) -> tuple[Arm, Arm, tuple[Arm, Arm] | None] | None:
+    """Classify both variants through the cache (only misses cost) and
+    return (A, B, noise arms). None after a --dry-run."""
+    ref_a, ref_b = args.live
+    mods = {ref: load_variant(ref) for ref in dict.fromkeys(args.live)}
+    sha_a, sha_b = variant_sha(mods[ref_a]), variant_sha(mods[ref_b])
+    repeats = max(args.repeats, 2) if sha_a == sha_b else args.repeats
+    if sha_a == sha_b and args.repeats < 2:
+        print(f"{BLUE}compare:{RESET} {ref_a} and {ref_b} send the same prompt ({sha_a}): "
+              "comparing its repeat 0 with repeat 1 (--repeats raised to 2)")
+    plan = live_plan(cache, aids, [(ref_a, sha_a), (ref_b, sha_b)], model=args.model, repeats=repeats)
+    total = sum(m for _, _, m in plan)
+    for ref, sha, misses in plan:
+        print(f"{BLUE}compare:{RESET} {ref} -> prompt_sha {sha}: {len(aids) * repeats - misses} cache hits, "
+              f"{misses} API calls")
+    print(f"{BLUE}compare:{RESET} {total} API calls in all, est ~${total * EST_USD_PER_CALL:.2f} (model {args.model})")
+    if args.dry_run:
+        return None
+    if total:
+        texts = fetch_texts(args.db, aids)
+        missing = [x for x in aids if x not in texts]
+        if missing:
+            print(f"{YELLOW}compare:{RESET} {len(missing)} set paper(s) no longer in `papers`, skipping them.")
+        for ref, sha, misses in plan:
+            if not misses:
+                continue
+            mod = mods[ref]
+
+            def classify(title, abstract, mod=mod):
+                c, u = mod.classify_paper(title, abstract, model=args.model)
+                return ({"relevant": c.relevant, "tags": c.tags, "confidence": c.confidence, "reason": c.reason},
+                        {"prompt": u.prompt_tokens, "cached": u.cached_tokens, "completion": u.completion_tokens})
+
+            run = classify_with_cache(
+                cache, [x for x in aids if x in texts], texts, model=args.model, sha=sha, repeats=repeats,
+                classify=classify, on_error=lambda aid, exc: print(f"{YELLOW}compare:{RESET} error on {aid}: {exc}"))
+            print(f"{GREEN}compare:{RESET} {ref}: {run.api_calls} API calls, {run.hits} cache hits, "
+                  f"{len(run.errors)} errors")
+
+    def arm(ref, sha, r):
+        return arm_from_cache(cache, aids, model=args.model, sha=sha, label=f"{ref} ({sha}) r{r}", repeat=r)
+
+    a = arm(ref_a, sha_a, 0)
+    b = arm(ref_b, sha_b, 1 if sha_a == sha_b else 0)
+    noise = (arm(ref_a, sha_a, 0), arm(ref_a, sha_a, 1)) if repeats >= 2 and sha_a != sha_b else None
+    return a, b, noise
 
 
 # --- comparison ------------------------------------------------------------------
@@ -438,6 +557,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompt-sha", default=None,
                     help="Prompt version of cache:/policy: arms (default: the current PROMPT_SHA)")
     ap.add_argument("--ab-file", type=Path, default=AB_FILE, help="A/B file for ab: arms (default: %(default)s)")
+    ap.add_argument("--live", nargs=2, metavar=("REF_A", "REF_B"),
+                    help="Run two prompt variants (git refs, or `worktree`) live on the set, through the cache")
+    ap.add_argument("--repeats", type=int, default=1, help="With --live: repeats per variant (2+ gives a noise floor)")
+    ap.add_argument("--dry-run", action="store_true", help="With --live: print cache misses and cost, call nothing")
+    ap.add_argument("--db", default=None, help="With --live: PostgreSQL DSN for paper text (default: $DATABASE_URL)")
     ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
                     help="Paired bootstrap resamples (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0)
@@ -448,11 +572,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         list_runs(records)
         return 0
-    if not (args.a and args.b):
-        ap.error("give two arms A and B (or --list)")
+    if args.live and (args.a or args.b):
+        ap.error("--live replaces the arms A and B")
+    if not args.live and not (args.a and args.b):
+        ap.error("give two arms A and B, --live REF_A REF_B, or --list")
+    if args.repeats < 1:
+        ap.error("--repeats must be >= 1")
 
-    specs = [args.a, args.b, *(args.noise or [])]
-    if any(s.split(":", 1)[0] in ("cache", "policy") for s in specs) or not args.noise:
+    specs = [s for s in (args.a, args.b, *(args.noise or [])) if s]
+    if args.live or any(s.split(":", 1)[0] in ("cache", "policy") for s in specs) or not args.noise:
         if args.model is None:
             from aisafety_pipeline import config
             args.model = config.LLM_MODEL
@@ -472,9 +600,17 @@ def main(argv: list[str] | None = None) -> int:
     kw = {"set_name": set_name, "set_sha": set_sha, "aids": aids, "records": records, "cache": cache,
           "model": args.model, "sha": args.prompt_sha, "ab_file": args.ab_file}
     try:
-        a, b = build_arm(args.a, **kw), build_arm(args.b, **kw)
+        if args.live:
+            live = run_live(args, cache, aids)
+            if live is None:
+                return 0
+            a, b, live_noise = live
+        else:
+            a, b = build_arm(args.a, **kw), build_arm(args.b, **kw)
         if args.noise:
             noise_arms = (build_arm(args.noise[0], **kw), build_arm(args.noise[1], **kw))
+        elif args.live:
+            noise_arms = live_noise
         else:
             noise_arms = default_noise(a, b, cache, aids, model=args.model, sha=args.prompt_sha)
         warnings = gold_warnings([a, b, *(noise_arms or ())], records, rel_gold, args)
@@ -505,7 +641,11 @@ def main(argv: list[str] | None = None) -> int:
         noise = compare(*noise_arms, gold, **boot)
         print_report(*noise_arms, noise, title="noise floor (same prompt vs itself)")
     else:
-        print(f"\n{YELLOW}compare:{RESET} no noise floor: pass --noise C D, or cache two repeats for this set.")
+        if args.live and a.meta.get("prompt_sha") == b.meta.get("prompt_sha"):
+            print(f"\n{BLUE}compare:{RESET} both refs send the same prompt, so the comparison above is itself "
+                  "its noise floor.")
+        else:
+            print(f"\n{YELLOW}compare:{RESET} no noise floor: pass --noise C D, or cache two repeats for this set.")
     print(f"\n{GREEN}verdict{RESET}")
     for line in verdict_lines(rep, noise):
         print(f"  {line}")

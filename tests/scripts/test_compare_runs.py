@@ -316,3 +316,94 @@ def test_default_noise_includes_the_review_queue(tmp_path):
     review = Arm("policy:review2", {"b": True}, needs_review=["a"], meta=meta)
     c0, c1 = default_noise(single, review, c, ["a", "b"], model=M, sha=S)
     assert c0.verdicts["a"] != c1.verdicts["a"]  # the disagreeing paper is in the floor
+
+
+# --- live prompt variants ----------------------------------------------------------
+
+import argparse  # noqa: E402
+import subprocess  # noqa: E402
+import types  # noqa: E402
+
+import compare_runs  # noqa: E402
+
+FAKE_CLASSIFIER = '''SYSTEM_PROMPT = "PROMPT-{v}"
+_RESPONSE_JSON_SCHEMA = {{"name": "x", "schema": {{"properties": {{"reason": {{}}, "relevant": {{}}}}}}}}
+'''
+
+
+def test_load_variant_from_git_ref(tmp_path, monkeypatch):
+    from aisafety_pipeline.llm_classify import prompt_sha
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    path = tmp_path / compare_runs.CLASSIFIER_PATH
+    path.parent.mkdir(parents=True)
+    for v in ("one", "two"):
+        path.write_text(FAKE_CLASSIFIER.format(v=v))
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", v)
+    made = []
+    real_ntf = compare_runs.tempfile.NamedTemporaryFile
+
+    def spy(*a, **kw):
+        f = real_ntf(*a, **kw)
+        made.append(Path(f.name))
+        return f
+
+    monkeypatch.setattr(compare_runs.tempfile, "NamedTemporaryFile", spy)
+    old = compare_runs.load_variant("HEAD~1", repo=tmp_path)
+    new = compare_runs.load_variant("HEAD", repo=tmp_path)
+    assert (old.SYSTEM_PROMPT, new.SYSTEM_PROMPT) == ("PROMPT-one", "PROMPT-two")
+    assert compare_runs.variant_sha(old) == prompt_sha("PROMPT-one", old._RESPONSE_JSON_SCHEMA)
+    assert compare_runs.variant_sha(old) != compare_runs.variant_sha(new)
+    assert len(made) == 2 and not any(f.exists() for f in made)  # temp sources are removed
+    with pytest.raises(CompareError, match="git show failed"):
+        compare_runs.load_variant("no-such-ref", repo=tmp_path)
+
+
+def _fake_module(prompt, verdict, calls):
+    def classify_paper(title, abstract, *, model):
+        calls.append((prompt, title))
+        return (types.SimpleNamespace(relevant=verdict(title), tags=[], confidence=0.9, reason=""),
+                types.SimpleNamespace(prompt_tokens=10, cached_tokens=0, completion_tokens=2))
+    return types.SimpleNamespace(SYSTEM_PROMPT=prompt, _RESPONSE_JSON_SCHEMA={"s": 1}, classify_paper=classify_paper)
+
+
+def _live_args(**kw):
+    ns = dict(live=["A", "B"], repeats=1, dry_run=False, db=None, model=M)
+    ns.update(kw)
+    return argparse.Namespace(**ns)
+
+
+def test_run_live_dry_run_and_cache(tmp_path, monkeypatch):
+    calls: list = []
+    mods = {"A": _fake_module("pa", lambda t: True, calls), "B": _fake_module("pb", lambda t: t == "a", calls)}
+    monkeypatch.setattr(compare_runs, "load_variant", lambda ref: mods[ref])
+    monkeypatch.setattr(compare_runs, "fetch_texts", lambda db, aids: {x: (x, "abs") for x in aids})
+    cache = LlmCache(tmp_path)
+    aids = ["a", "b", "c"]
+
+    assert compare_runs.run_live(_live_args(dry_run=True), cache, aids) is None
+    assert calls == [] and not list(tmp_path.rglob("*.jsonl"))
+
+    a, b, noise = compare_runs.run_live(_live_args(repeats=2), cache, aids)
+    assert len(calls) == 12  # 2 prompts x 3 papers x 2 repeats
+    assert a.verdicts == {"a": True, "b": True, "c": True}
+    assert b.verdicts == {"a": True, "b": False, "c": False}
+    assert noise is not None and noise[0].label.endswith("r0") and noise[1].label.endswith("r1")
+
+    calls.clear()
+    compare_runs.run_live(_live_args(repeats=2), cache, aids)
+    assert calls == []  # everything cached: $0
+
+
+def test_run_live_same_prompt_compares_repeats(tmp_path, monkeypatch):
+    calls: list = []
+    mod = _fake_module("same", lambda t: True, calls)
+    monkeypatch.setattr(compare_runs, "load_variant", lambda ref: mod)
+    monkeypatch.setattr(compare_runs, "fetch_texts", lambda db, aids: {x: (x, "abs") for x in aids})
+    a, b, noise = compare_runs.run_live(_live_args(live=["A", "B"]), LlmCache(tmp_path), ["a", "b"])
+    assert len(calls) == 4  # one prompt, repeats raised to 2
+    assert a.label.endswith("r0") and b.label.endswith("r1") and noise is None

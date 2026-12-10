@@ -118,6 +118,8 @@ The report covers the papers both arms scored:
 
 It also shows the **noise floor**, the same prompt compared with itself: `--noise C D`, or by default cached repeats 0 and 1. A change matters only if it stands out from that noise.
 
+**Two prompt variants live.** `--live REF_A REF_B` runs the classifier as it is at two git refs (or `worktree`) on the set. It goes through the cache, so only misses cost anything, and `--dry-run` prints the misses and the cost first. With `--repeats 2` it also gives variant A's noise floor.
+
 **Don't use a stored verdict as the baseline on a set drawn by that verdict.** `random-relevant-v1` was sampled because production stored "relevant", so any fresh run flips papers only one way and looks more precise, even with no change at all. The script warns when this happens. Compare two fresh runs instead.
 
 ## Gold policy
