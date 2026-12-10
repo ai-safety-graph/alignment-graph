@@ -149,7 +149,7 @@ def print_listings(results: dict[str, PaperResult], titles: dict[str, str]) -> N
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=None, help="PostgreSQL DSN; defaults to $DATABASE_URL")
-    ap.add_argument("--model", default=config.LLM_MODEL)
+    ap.add_argument("--model", default=None, help=f"Classifier model for live runs (default: {config.LLM_MODEL})")
     ap.add_argument("--limit", type=int, default=None, help="Score at most N eval-set papers")
     ap.add_argument("--bootstrap", type=non_negative_int, default=1000, metavar="N",
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
@@ -159,6 +159,9 @@ def main() -> int:
                     help="Score the verdicts stored in `papers` (production) instead of classifying live; no API call")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
+    if args.stored and args.model is not None:
+        ap.error("--model has no effect with --stored: stored verdicts keep the model that made them")
+    args.model = args.model or config.LLM_MODEL
 
     eval_set, eval_path = load_set_or_exit(args.set)
     annotations = load_annotations()
@@ -182,13 +185,13 @@ def main() -> int:
     conn = connect(args.db)
     try:
         rows = conn.execute(
-            f"SELECT id, title, summary, {STORED_COLUMNS} FROM papers WHERE id = ANY(%s)",
+            f"SELECT id, title, summary{', ' + STORED_COLUMNS if args.stored else ''} FROM papers WHERE id = ANY(%s)",
             (ids,),
         ).fetchall()
     finally:
         conn.close()
     text_by_id = {r["id"]: (r["title"], r["summary"]) for r in rows}
-    stored_by_id = {r["id"]: stored_prediction(r) for r in rows}
+    stored_by_id = {r["id"]: stored_prediction(r) for r in rows} if args.stored else {}
     missing = [pid for pid in ids if pid not in text_by_id]
     if missing:
         print(f"{YELLOW}eval:{RESET} {len(missing)} eval-set paper(s) no longer in `papers`, skipping them.")
