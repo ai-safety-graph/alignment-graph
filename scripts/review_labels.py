@@ -20,8 +20,11 @@ Queue order (papers you already judged for relevance are skipped):
 By default the queue covers every set in evals/sets/ except the canary;
 --set restricts it.
 
-Quit any time with `q`, Ctrl-C or Ctrl-D: every answer given so far is
-already on disk. Commit evals/ afterwards. Reads titles and abstracts
+Quit any time with `q`, Ctrl-C or Ctrl-D: every paper you finished is
+already on disk, and quitting at a paper's last prompt (the note) saves
+that paper first. A paper's queue bucket says what the judge did, so it
+is shown only with the reveal (the order is fixed, so its position
+hints at it: answer from the paper). Commit evals/ afterwards. Reads titles and abstracts
 from the DB (read-only); no API calls.
 
 Usage:
@@ -120,6 +123,7 @@ class Answer:
     borderline: bool
     tags: dict[str, bool] | None  # None: tags not reviewed
     note: str
+    quit_after: bool = False  # the reviewer quit at the note prompt: save, then stop
 
 
 @dataclass
@@ -184,7 +188,14 @@ class Session:
         borderline = self.ask("  Borderline (a careful reader could decide the other way)? [y/N]: ",
                               {"y": "yes", "n": "no", "": "no", "q": "quit"}) == "yes"
         tags = self.ask_tags() if rel == "yes" else None
-        note = self.input_fn("  Note (optional, Enter to skip): ").strip()
+        # Quitting at the last prompt keeps the paper's answers (with no
+        # note) rather than throwing them away.
+        try:
+            note = self.input_fn("  Note (optional, Enter to skip, q = save and quit): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            note = "q"
+        if note.lower() == "q":
+            return Answer(rel == "yes", borderline, tags, "", quit_after=True)
         return Answer(rel == "yes", borderline, tags, note)
 
     # -- writing
@@ -227,7 +238,9 @@ class Session:
     # -- main loop
 
     def review(self, aid: str, bucket: str, pos: str, title: str, abstract: str) -> None:
-        self.print_fn(f"{'-' * 78}\n{BLUE}[{pos}] {bucket}{RESET}  {aid}\n")
+        # The bucket says what the judge did (flagged borderline, samples
+        # split), so it is shown only with the reveal.
+        self.print_fn(f"{'-' * 78}\n{BLUE}[{pos}]{RESET}  {aid}\n")
         self.print_fn(textwrap.fill(title, width=100))
         self.print_fn("")
         self.print_fn(textwrap.fill(abstract or "(no abstract)", width=100))
@@ -236,7 +249,10 @@ class Session:
         if ans is None:
             return
         self.write(aid, ans)
+        if ans.quit_after:
+            raise Quit
         while True:
+            self.print_fn(f"  {DIM}queue: {bucket}{RESET}")
             self.reveal(aid, ans)
             nxt = self.ask("  [Enter] next, [c] change my answer, [q] quit: ", {"": "next", "c": "change", "q": "quit"})
             if nxt == "next":
@@ -246,6 +262,8 @@ class Session:
                 return
             revised.note = f"{REVISED_NOTE} {revised.note}".strip()
             self.write(aid, revised)
+            if revised.quit_after:
+                raise Quit
             ans = revised
 
     def run(self, queue: list[tuple[str, str]], texts: dict[str, tuple[str, str]]) -> None:
@@ -255,6 +273,13 @@ class Session:
 
 
 # --- queue and texts ---------------------------------------------------------------
+
+
+def positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
 
 
 def default_set_names() -> list[str]:
@@ -286,7 +311,7 @@ def main(argv: list[str] | None = None, *, input_fn: Callable[[str], str] = inpu
     ap.add_argument("--labeller", required=True, help="Your handle, recorded on every label you give")
     ap.add_argument("--set", action="append", dest="sets", metavar="NAME",
                     help="Only papers in these sets (repeatable; default: every set but the canary)")
-    ap.add_argument("--limit", type=int, default=None, help="Review at most N papers this session")
+    ap.add_argument("--limit", type=positive_int, default=None, help="Review at most N papers this session")
     ap.add_argument("--seed", type=int, default=0, help="Order of the borderline and random buckets")
     ap.add_argument("--db", default=None, help="PostgreSQL DSN for titles and abstracts; defaults to $DATABASE_URL")
     ap.add_argument("--store", type=Path, default=ANNOTATIONS_PATH, help="Annotation store (default: %(default)s)")
@@ -297,8 +322,6 @@ def main(argv: list[str] | None = None, *, input_fn: Callable[[str], str] = inpu
     annotations = load_annotations(args.store)
     set_names = args.sets or default_set_names()
     queue = queue_for(set_names, annotations, args.labeller, args.seed)
-    if args.limit is not None:
-        queue = queue[: args.limit]
     if not queue:
         print_fn(f"{GREEN}review:{RESET} nothing left to review for {args.labeller!r} in {', '.join(set_names)}.")
         return 0
@@ -307,11 +330,12 @@ def main(argv: list[str] | None = None, *, input_fn: Callable[[str], str] = inpu
     if missing:
         print_fn(f"{YELLOW}review:{RESET} {len(missing)} paper(s) are no longer in `papers`; skipping them.")
         queue = [(aid, b) for aid, b in queue if aid in texts]
+    if args.limit is not None:
+        queue = queue[: args.limit]
 
-    counts = {b: sum(1 for _, x in queue if x == b) for b in dict.fromkeys(b for _, b in queue)}
-    print_fn(f"{BLUE}review:{RESET} {len(queue)} papers for {args.labeller!r} "
-             f"({', '.join(f'{n} {b}' for b, n in counts.items())}); writing to {args.store}")
-    print_fn("Answer before you see the judge. q, Ctrl-C or Ctrl-D quits; answers are saved as you go.")
+    print_fn(f"{BLUE}review:{RESET} {len(queue)} papers for {args.labeller!r}; writing to {args.store}")
+    print_fn("Answer before you see the judge. Each paper is saved once you answer its last question; "
+             "q, Ctrl-C or Ctrl-D quits.")
 
     session = Session(args.labeller, args.store, Rubric.load(), annotations, input_fn=input_fn, print_fn=print_fn)
     try:

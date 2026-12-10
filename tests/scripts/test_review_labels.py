@@ -186,6 +186,23 @@ def test_quit_mid_paper_keeps_earlier_answers_and_reruns_skip_them(env):
     assert "2 papers for 'alice'" in s.text  # P2 is no longer offered
 
 
+def test_quit_at_note_saves_the_paper_first(env):
+    store, _, _ = env
+    for quit_answers in (["y", "y", "2", "q"], ["n", ""]):  # q at the note; EOF at the note
+        run(env, quit_answers)
+    mine = [a for a in load_annotations(store) if a["labeller"]["kind"] == "human"]
+    # First run labels P2 (relevant + tags, no note) and stops; the second labels P1 (not relevant).
+    assert [(a["aid"], a["task"], a["rationale"]) for a in mine] == [(P2, "relevant", ""), (P2, "tags", ""),
+                                                                    (P1, "relevant", "")]
+
+
+def test_bucket_is_shown_only_with_the_reveal(env):
+    _, s = run(env, ["n", "", "", "", "q"])
+    first_answer_at = s.prompts[0][1]
+    assert "contested" not in "\n".join(s.out[:first_answer_at])
+    assert "queue: contested" in s.text
+
+
 def test_change_answer_appends_a_newer_judgment(env):
     store, _, _ = env
     # P2: yes, not borderline, skip tags, no note; then change to no.
@@ -212,6 +229,8 @@ def test_limit_and_bad_handle(env):
     assert "1 papers for 'alice'" in s.text
     with pytest.raises(SystemExit):
         run(env, [], "--labeller", "bad handle")
+    with pytest.raises(SystemExit):
+        run(env, [], "--limit", "0")
 
 
 def test_tests_never_touch_the_real_store(env):
