@@ -15,6 +15,14 @@ Usage:
     python scripts/eval_llm_classify.py --bootstrap 0   # skip confidence intervals
     python scripts/eval_llm_classify.py --no-log        # don't append to data/eval_runs.jsonl
     python scripts/eval_llm_classify.py --set llm-v1 --gold-policy human-only
+    python scripts/eval_llm_classify.py --set random-relevant-v1 --stored   # production's verdicts, no API call
+
+--stored scores the verdicts production stored in `papers` (llm_relevant,
+llm_tags) instead of classifying live: free, and the way to measure
+production itself (e.g. its precision on random-relevant-v1). Stored
+verdicts may come from several prompt versions; each prediction in the run
+log carries its own prompt_sha (llm_prompt_sha, null before it was stored),
+and the record's top-level prompt_sha is set only if they all agree.
 
 Gold labels are resolved from evals/labels/annotations.jsonl under
 --gold-policy; the header says how many came from humans, LLM judges or
@@ -67,6 +75,24 @@ from _labels import gold_fields, load_annotations, resolve_set, resolve_tag_set 
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
 from aisafety_pipeline.llm_classify import PROMPT_SHA, TokenUsage, classify_paper, estimate_cost  # noqa: E402
+
+STORED_COLUMNS = "llm_relevant, llm_tags, llm_confidence, llm_reason, llm_prompt_sha, llm_model"
+
+
+def stored_prediction(row) -> dict | None:
+    """The run-log prediction for a paper's stored production verdict, or
+    None if production never classified it."""
+    if row["llm_relevant"] is None:
+        return None
+    return {"relevant": bool(row["llm_relevant"]), "tags": list(row["llm_tags"] or []),
+            "confidence": row["llm_confidence"], "reason": row["llm_reason"],
+            "prompt_sha": row["llm_prompt_sha"], "model": row["llm_model"]}
+
+
+def common_value(values) -> str | None:
+    """The single value shared by all of `values`, else None."""
+    distinct = set(values)
+    return distinct.pop() if len(distinct) == 1 else None
 
 
 @dataclass
@@ -129,6 +155,8 @@ def main() -> int:
                     help="Bootstrap resamples for 95%% CIs (0 = off)")
     ap.add_argument("--bootstrap-seed", type=int, default=0, help="RNG seed for the bootstrap")
     add_gold_args(ap, "llm-v1")
+    ap.add_argument("--stored", action="store_true",
+                    help="Score the verdicts stored in `papers` (production) instead of classifying live; no API call")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
 
@@ -154,21 +182,33 @@ def main() -> int:
     conn = connect(args.db)
     try:
         rows = conn.execute(
-            "SELECT id, title, summary FROM papers WHERE id = ANY(%s)",
+            f"SELECT id, title, summary, {STORED_COLUMNS} FROM papers WHERE id = ANY(%s)",
             (ids,),
         ).fetchall()
     finally:
         conn.close()
     text_by_id = {r["id"]: (r["title"], r["summary"]) for r in rows}
+    stored_by_id = {r["id"]: stored_prediction(r) for r in rows}
     missing = [pid for pid in ids if pid not in text_by_id]
     if missing:
         print(f"{YELLOW}eval:{RESET} {len(missing)} eval-set paper(s) no longer in `papers`, skipping them.")
     ids = [pid for pid in ids if pid in text_by_id]
+    unclassified: list[str] = []
+    if args.stored:
+        unclassified = [pid for pid in ids if stored_by_id[pid] is None]
+        if unclassified:
+            print(f"{YELLOW}eval:{RESET} {len(unclassified)} paper(s) have no stored verdict, skipping them.")
+        ids = [pid for pid in ids if stored_by_id[pid] is not None]
     if not ids:
         print(f"{YELLOW}eval:{RESET} no scorable papers.")
         return 1
 
-    print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r} prompt_sha={PROMPT_SHA}\n")
+    if args.stored:
+        shas = {stored_by_id[pid]["prompt_sha"] for pid in ids}
+        print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers' STORED production verdicts "
+              f"(prompt_sha: {', '.join(sorted(str(s) for s in shas))}); no API call\n")
+    else:
+        print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r} prompt_sha={PROMPT_SHA}\n")
 
     results: dict[str, PaperResult] = {}
     predictions: dict[str, dict] = {}
@@ -179,6 +219,12 @@ def main() -> int:
         title, summary = text_by_id[pid]
         gold_relevant = rel_gold.gold[pid].value
         gold_tags: dict[str, bool] = tag_gold.gold[pid].value if pid in tag_gold.gold else {}
+
+        if args.stored:
+            pred = stored_by_id[pid]
+            results[pid] = score_paper(gold_relevant, gold_tags, pred["relevant"], set(pred["tags"]))
+            predictions[pid] = pred
+            continue
 
         try:
             classification, usage = classify_paper(title, summary or "", model=args.model)
@@ -219,7 +265,7 @@ def main() -> int:
 
     print_listings(results, {pid: text_by_id[pid][0] for pid in results})
 
-    cost = estimate_cost(args.model, total_usage)
+    cost = 0.0 if args.stored else estimate_cost(args.model, total_usage)
     cost_str = "n/a" if cost is None else (f"${cost:.2f}" if cost >= 0.01 else f"${cost:.4f}")
     print(
         f"\n{GREEN}eval:{RESET} tokens(prompt={total_usage.prompt_tokens} "
@@ -236,7 +282,7 @@ def main() -> int:
             # Over the scored papers only, so a --limit run doesn't log the
             # full set's label counts and gold_sha.
             gold=gold_fields([rel_gold.restrict(results), tag_gold.restrict(results)], args.rubric_sha),
-            prompt_sha=PROMPT_SHA,
+            prompt_sha=(common_value(p["prompt_sha"] for p in predictions.values()) if args.stored else PROMPT_SHA),
             predictions=predictions,
             metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag)},
             ci={"relevance": rel_ci, "tags": tag_ci},
@@ -249,8 +295,10 @@ def main() -> int:
                          for pid, r in results.items() if r.missed or r.extra},
             },
             extra={
-                "model": args.model,
+                "mode": "stored" if args.stored else "live",
+                "model": (common_value(p["model"] for p in predictions.values()) if args.stored else args.model),
                 "limit": args.limit,
+                "no_stored_verdict": unclassified,
                 "errors": {"count": len(error_ids), "aids": error_ids},
                 "missing_from_papers": missing,
                 "usage": {"prompt": total_usage.prompt_tokens, "cached": total_usage.cached_tokens,
