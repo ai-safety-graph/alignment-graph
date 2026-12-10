@@ -95,6 +95,14 @@ How it works:
 - the canary set;
 - the borderline rate.
 
+## Scoring the classifier: cache and repeats
+
+`scripts/eval_llm_classify.py --set <name>` scores the classifier against a set's gold labels. Each run appends a record to `data/eval_runs.jsonl` (git-ignored).
+- **Cache.** Live predictions are cached in `data/llm_cache/<model>/<prompt_sha>.jsonl` (git-ignored, `scripts/_llm_cache.py`), keyed by (model, prompt_sha, aid, repeat). Only cache misses call the API, and the run prints the hits and calls before it starts. A key is never overwritten.
+- **Seeding.** `scripts/seed_llm_cache.py` copies the predictions of live runs already in the run log into the cache, each at the lowest free repeat for its paper. It is safe to re-run.
+- **Repeats.** `--repeats N` takes N samples per paper. Metrics use repeat 0, so they mean the same as a single run. The run also reports the **flip rate**, the share of papers whose N verdicts disagree, and the repeat 0 vs 1 rate. With N ≥ 2 it compares two signals of the classifier's errors: run disagreement and the model's own `confidence`. The run log then gains `repeat_predictions`, `metrics.flip` and `metrics.error_signals`.
+- **Stored verdicts.** `--stored` scores production's stored verdicts at no cost. It takes no `--repeats`.
+
 ## Gold policy
 
 `scripts/_labels.py` (`resolve_gold`, `resolve_set`) turns a paper's annotations into one gold label, using the policy chosen with `--gold-policy`:

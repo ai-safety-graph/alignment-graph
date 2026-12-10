@@ -117,6 +117,34 @@ def cohen_kappa(pairs: list[tuple[bool, bool]]) -> float | None:
     return (observed - expected) / (1 - expected)
 
 
+def flip_stats(verdicts: dict[str, list[bool]]) -> dict:
+    """Run-to-run disagreement over papers' repeated relevance verdicts
+    (aid -> [repeat 0, repeat 1, ...]). `flip_rate` is the share of papers
+    whose repeats are not unanimous; `pair01` compares repeats 0 and 1
+    only, the figure comparable to a single re-run. Papers with fewer
+    than two verdicts are left out."""
+    multi = {aid: v for aid, v in verdicts.items() if len(v) >= 2}
+    split = sorted(aid for aid, v in multi.items() if len(set(v)) > 1)
+    flips01 = sum(v[0] != v[1] for v in multi.values())
+    n = len(multi)
+    return {"n": n, "repeats": min((len(v) for v in multi.values()), default=0),
+            "unanimous": n - len(split), "split": len(split), "split_aids": split,
+            "flip_rate": len(split) / n if n else None,
+            "pair01": {"flips": flips01, "rate": flips01 / n if n else None}}
+
+
+def auroc(scores: list[float], labels: list[bool]) -> float | None:
+    """Area under the ROC curve: the probability that a random positive
+    scores above a random negative (ties count half). None if either
+    class is empty."""
+    pos = [s for s, y in zip(scores, labels, strict=True) if y]
+    neg = [s for s, y in zip(scores, labels, strict=True) if not y]
+    if not pos or not neg:
+        return None
+    wins = sum((p > q) + 0.5 * (p == q) for p in pos for q in neg)
+    return wins / (len(pos) * len(neg))
+
+
 def fmt_metric(name: str, value: float, ci: dict | None) -> str:
     """`precision=0.619 [0.42, 0.82]`, or without brackets if no CI."""
     if ci is None:
