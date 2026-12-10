@@ -304,6 +304,14 @@ def fetch_texts(db: str | None, aids: list[str]) -> dict[str, tuple[str, str]]:
     return {r["id"]: (r["title"], r["summary"] or "") for r in rows}
 
 
+def mixed_gold_message(rs: ResolvedSet) -> str:
+    """Why a comparison over human and LLM gold at once is refused: a paired
+    test would blend accuracy with agreement-with-the-judge."""
+    n = {k: len(v) for k, v in rs.tier_aids().items()}
+    return (f"the gold of the compared papers mixes {n['human']} human and {n['llm']} LLM labels. "
+            "Compare on one kind at a time: --gold-policy human-only, or llm-only.")
+
+
 def run_live(args, cache: LlmCache, aids: list[str]) -> tuple[Arm, Arm, tuple[Arm, Arm] | None] | None:
     """Classify both variants through the cache (only misses cost) and
     return (A, B, noise arms). None after a --dry-run."""
@@ -593,13 +601,6 @@ def main(argv: list[str] | None = None) -> int:
     rel_gold = resolve_set(aids, load_annotations(), "relevant", args.gold_policy, rubric_sha=args.rubric_sha)
     gold = {aid: g.value for aid, g in rel_gold.gold.items()}
     print(f"{BLUE}compare:{RESET} set {set_name!r}, {rel_gold.header()}")
-    if rel_gold.mixed:
-        # A paired test over human and LLM gold at once would blend accuracy
-        # with agreement-with-the-judge; compare on one kind at a time.
-        n = {k: len(v) for k, v in rel_gold.tier_aids().items()}
-        print(f"{YELLOW}compare:{RESET} the gold mixes {n['human']} human and {n['llm']} LLM labels. "
-              "Compare on one kind at a time: --gold-policy human-only, or llm-only.")
-        return 1
     if rel_gold.judge_note():
         print(f"{BLUE}compare:{RESET} metrics below are {rel_gold.judge_note()}")
 
@@ -607,6 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     kw = {"set_name": set_name, "set_sha": set_sha, "aids": aids, "records": records, "cache": cache,
           "model": args.model, "sha": args.prompt_sha, "ab_file": args.ab_file}
     try:
+        if args.live and rel_gold.mixed:
+            raise CompareError(mixed_gold_message(rel_gold))  # --live scores the whole set: refuse before paying
         if args.live:
             live = run_live(args, cache, aids)
             if live is None:
@@ -620,6 +623,11 @@ def main(argv: list[str] | None = None) -> int:
             noise_arms = live_noise
         else:
             noise_arms = default_noise(a, b, cache, aids, model=args.model, sha=args.prompt_sha)
+        # Only the papers both arms decided are compared, so only their gold
+        # must be of one kind.
+        shared = rel_gold.restrict((set(a.verdicts) | set(a.needs_review)) & (set(b.verdicts) | set(b.needs_review)))
+        if shared.mixed:
+            raise CompareError(mixed_gold_message(shared))
         warnings = gold_warnings([a, b, *(noise_arms or ())], records, rel_gold, args)
     except CompareError as exc:
         print(f"{YELLOW}compare:{RESET} {exc}")

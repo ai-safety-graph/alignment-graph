@@ -259,9 +259,6 @@ def main() -> int:
     tag_gold = resolve_tag_set(rel_gold, annotations, rubric_sha=args.rubric_sha)
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {rel_gold.header()}")
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {tag_gold.header()}")
-    for task, rs in (("relevance", rel_gold), ("tag", tag_gold)):
-        if rs.judge_note():
-            print(f"{BLUE}eval:{RESET} {task} metrics below are {rs.judge_note()}")
 
     # A paper is scored only if its relevance has a gold label. Its tags are
     # scored over the phrases its tag gold reviewed: none if its relevance
@@ -341,6 +338,11 @@ def main() -> int:
         gold_tags: dict[str, bool] = tag_gold.gold[pid].value if pid in tag_gold.gold else {}
         results[pid] = score_paper(rel_gold.gold[pid].value, gold_tags, pred["relevant"], set(pred["tags"]))
 
+    # Notes on the papers actually scored (after --limit and skips), so the
+    # human-gold count they mention matches the blocks below.
+    for task, rs in (("relevance", rel_gold.restrict(results)), ("tag", tag_gold.restrict(results))):
+        if rs.judge_note():
+            print(f"{BLUE}eval:{RESET} {task} metrics below are {rs.judge_note()}")
     boot = {"n": args.bootstrap, "seed": args.bootstrap_seed}
     pooled = summarize(results, boot)
     rel, tag, rel_ci, tag_ci = pooled["rel"], pooled["tag"], pooled["ci"]["relevance"], pooled["ci"]["tags"]

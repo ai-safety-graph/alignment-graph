@@ -170,8 +170,6 @@ def main() -> int:
     resolved = resolve_set(eval_set["aids"], load_annotations(), "relevant", args.gold_policy,
                            rubric_sha=args.rubric_sha)
     print(f"{BLUE}eval:{RESET} set {eval_set['name']!r}, {resolved.header()}")
-    if resolved.judge_note():
-        print(f"{BLUE}eval:{RESET} metrics below are {resolved.judge_note()}")
     if not resolved.gold:
         print(f"{YELLOW}eval:{RESET} no papers in this set have a gold relevance label under this policy.")
         return 1
@@ -199,6 +197,8 @@ def main() -> int:
     finally:
         conn.close()
 
+    if resolved.restrict(ids).judge_note():  # the papers actually scored
+        print(f"{BLUE}eval:{RESET} metrics below are {resolved.restrict(ids).judge_note()}")
     floors = parse_sweep(args.sweep)
     boot = {"n_boot": args.bootstrap, "boot_seed": args.bootstrap_seed}
     if args.at is not None:

@@ -191,6 +191,7 @@ class HumanComparison:
     human_contested: list[str] = field(default_factory=list)  # humans tied
     judge_contested: list[str] = field(default_factory=list)  # judge samples split
     no_judge: list[str] = field(default_factory=list)  # human gold, no judge label
+    judge_not_relevant: list[str] = field(default_factory=list)  # tags: the judge gave none to compare
     pairs: dict[str, tuple[bool, bool]] = field(default_factory=dict)  # relevance: aid -> (human, judge)
     phrase_pairs: list[tuple[bool, bool]] = field(default_factory=list)  # tags: per (paper, phrase)
     tag_diffs: dict[str, list[str]] = field(default_factory=dict)  # tags: aid -> differing phrases
@@ -214,10 +215,15 @@ class HumanComparison:
 
 def compare_with_humans(index: dict, aids: list[str], task: str) -> HumanComparison:
     """`index` must hold the human annotations plus this judge version's.
-    For tags, a paper counts only when both sides call it relevant, and only
-    the phrases both reviewed are compared."""
+    For tags, a paper counts only when the humans' relevance gold is
+    "relevant" (as in resolve_tag_set), and is compared only when the judge
+    calls it relevant too, on the phrases both reviewed."""
     out = HumanComparison(task)
     for aid in aids:
+        if task == "tags":
+            human_rel = resolve_gold(index, aid, "relevant", "prefer-human", tier="human")
+            if human_rel is None or human_rel.contested or human_rel.value is not True:
+                continue  # the humans' paper has no tags to score
         human = resolve_gold(index, aid, task, "prefer-human", tier="human")
         if human is None:
             continue
@@ -228,8 +234,12 @@ def compare_with_humans(index: dict, aids: list[str], task: str) -> HumanCompari
         judge = resolve_gold(index, aid, task, "llm-only", tier="llm")
         if task == "tags":
             judge_rel = resolve_gold(index, aid, "relevant", "llm-only", tier="llm")
-            if judge_rel is None or judge_rel.contested or judge_rel.value is not True:
-                continue  # the judge gave no tags to compare with
+            if judge_rel is not None and judge_rel.contested:
+                out.judge_contested.append(aid)
+                continue
+            if judge_rel is not None and judge_rel.value is False:
+                out.judge_not_relevant.append(aid)  # the judge gave no tags to compare with
+                continue
         if judge is None:
             out.no_judge.append(aid)
             continue
@@ -280,8 +290,10 @@ def print_human_section(hc: HumanComparison, index: dict, judge_index: dict, tit
     agree = (conf[(True, True)] + conf[(False, False)]) / n if n else None
     print(f"  {label}: {hc.n_human} papers with human gold{extra}; compared on {n} {unit}: "
           f"agreement {_pct(agree)}, kappa {kappa}")
-    if hc.judge_contested or hc.no_judge:
-        print(f"    not compared: {len(hc.judge_contested)} judge-contested, {len(hc.no_judge)} not judged by this version")
+    if hc.judge_contested or hc.no_judge or hc.judge_not_relevant:
+        print(f"    not compared: {len(hc.judge_contested)} judge-contested, {len(hc.no_judge)} not judged by this "
+              f"version" + (f", {len(hc.judge_not_relevant)} the judge calls not relevant (no tags)"
+                            if hc.judge_not_relevant else ""))
     print(f"    {'':18}{'judge yes':>10}{'judge no':>10}")
     for h, name in ((True, "human yes"), (False, "human no")):
         print(f"    {name:18}{conf[(h, True)]:>10}{conf[(h, False)]:>10}")

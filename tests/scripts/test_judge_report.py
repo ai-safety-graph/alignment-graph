@@ -136,10 +136,14 @@ def test_compare_with_humans_tags_only_where_both_say_relevant():
     t1, t2 = {"x": True, "y": False}, {"x": True, "y": True, "z": False}
     anns = [h(A, True), h(A, t1, task="tags"), j(A, True), j(A, True), j(A, t2, task="tags"), j(A, t2, task="tags"),
             h(B, True), h(B, {"x": True}, task="tags"), j(B, False), j(B, False)]
-    hc = jr.compare_with_humans(index_annotations(anns), [A, B], "tags")
-    assert hc.n_human == 2
+    # C: two of three humans say not relevant; the minority's tags don't count.
+    anns += [h(C, False, who="a"), h(C, False, who="b"), h(C, True, who="c"), h(C, {"x": True}, task="tags", who="c"),
+             j(C, True), j(C, True), j(C, {"x": False}, task="tags"), j(C, {"x": False}, task="tags")]
+    hc = jr.compare_with_humans(index_annotations(anns), [A, B, C], "tags")
+    assert hc.n_human == 2  # A and B; C has no human tags to score
     assert sorted(hc.phrase_pairs) == [(False, True), (True, True)]  # shared phrases x, y of A
     assert hc.tag_diffs == {A: ["y"]}
+    assert hc.judge_not_relevant == [B]
 
 
 def section(anns, aids, min_human=30):
