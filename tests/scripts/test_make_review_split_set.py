@@ -1,5 +1,11 @@
-import make_review_split_set as m
+import sys
+from pathlib import Path
+
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+
+import make_review_split_set as m  # noqa: E402
 
 A = "https://arxiv.org/abs/2601.00001"
 B = "https://arxiv.org/abs/2601.00002"
