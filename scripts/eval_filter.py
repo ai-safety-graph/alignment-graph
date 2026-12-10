@@ -26,6 +26,8 @@ papers, but not the optimism of picking the best tau on that same sample.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import sys
 from pathlib import Path
 
@@ -137,6 +139,19 @@ def report_at(heading: str, tau: float, scores: dict[str, float], labels: dict[s
     return {"metrics": {"tau": tau, **metrics_dict(c)}, "ci": ci, "misclassified": {"fp": fps, "fn": fns}}
 
 
+def evaluate(name: str, scores: dict[str, float], labels: dict[str, bool], titles: dict[str, str],
+             floors: list[float], at: float | None, boot: dict) -> tuple[float, list[dict], dict[str, dict]]:
+    """The sweep, then metrics at the best-F1 tau and at `at`: (best tau,
+    sweep rows, fmt_tau(tau) -> metrics/ci/misclassified)."""
+    best_tau, sweep_rows = report(name, scores, labels, floors)
+    at_tau = {fmt_tau(best_tau): report_at("best-F1", best_tau, scores, labels, titles, **boot)}
+    print(f"  {YELLOW}note:{RESET} best tau was picked on these same {len(labels)} papers, so its F1 is "
+          f"optimistic; the CI doesn't cover that selection.")
+    if at is not None and fmt_tau(at) not in at_tau:
+        at_tau[fmt_tau(at)] = report_at("--at", at, scores, labels, titles, **boot)
+    return best_tau, sweep_rows, at_tau
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=None, help="PostgreSQL DSN; defaults to $DATABASE_URL")
@@ -185,16 +200,33 @@ def main() -> int:
         conn.close()
 
     floors = parse_sweep(args.sweep)
-    best_tau, sweep_rows = report("centroid (raw cosine)", scores, labels, floors)
     boot = {"n_boot": args.bootstrap, "boot_seed": args.bootstrap_seed}
     if args.at is not None:
         args.at = round(args.at, 4)  # the sweep's precision, so the logged tau is the one scored
-    at_tau: dict[str, dict] = {}  # fmt_tau(tau) -> metrics/ci/misclassified
-    at_tau[fmt_tau(best_tau)] = report_at("best-F1", best_tau, scores, labels, titles, **boot)
-    print(f"  {YELLOW}note:{RESET} best tau was picked on these same {len(ids)} papers, so its F1 is "
-          f"optimistic; the CI doesn't cover that selection.")
-    if args.at is not None and fmt_tau(args.at) not in at_tau:
-        at_tau[fmt_tau(args.at)] = report_at("--at", args.at, scores, labels, titles, **boot)
+    # Human and LLM gold never pool in what is printed: with both, each kind
+    # gets its own sweep (the run log keeps the pooled numbers in `metrics`
+    # for comparability, and adds `metrics_by_gold`).
+    scored = resolved.restrict(ids)
+    tiers = scored.tier_aids()
+    if scored.mixed:
+        with contextlib.redirect_stdout(io.StringIO()):
+            best_tau, sweep_rows, at_tau = evaluate("centroid (raw cosine)", scores, labels, titles, floors,
+                                                    args.at, boot)
+    else:
+        best_tau, sweep_rows, at_tau = evaluate("centroid (raw cosine)", scores, labels, titles, floors, args.at, boot)
+    by_gold: dict[str, dict] = {}
+    if tiers["human"]:
+        for kind, label in (("human", "human gold"), ("llm", "LLM gold, agreement with the judge")):
+            if not tiers[kind]:
+                continue
+            sub = {pid: labels[pid] for pid in tiers[kind]}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out if not scored.mixed else sys.stdout):
+                k_best, _, k_at = evaluate(f"centroid (raw cosine), on {label} (n={len(sub)})", scores, sub, titles,
+                                           floors, args.at, boot)
+            by_gold[kind] = {"n": len(sub), "best_tau": k_best,
+                             "metrics": {t: v["metrics"] for t, v in k_at.items()},
+                             "ci": {t: v["ci"] for t, v in k_at.items()}}
 
     print(f"\n{YELLOW}eval:{RESET} pick based on whether you'd rather over- or under-keep "
           f"(precision vs recall), not F1 alone -- then re-check a few papers by eye before "
@@ -218,6 +250,7 @@ def main() -> int:
                 "seeds": file_fingerprint(Path(args.seeds)),
                 "sweep": {"lo": lo, "hi": hi, "step": step, "rows": sweep_rows},
                 "best_tau": best_tau,
+                **({"metrics_by_gold": by_gold} if by_gold else {}),
                 "at_tau": args.at,
                 "missing_embeddings": missing,
                 "bootstrap": {"n": args.bootstrap, "seed": args.bootstrap_seed},

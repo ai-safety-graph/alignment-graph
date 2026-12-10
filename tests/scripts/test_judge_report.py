@@ -98,3 +98,68 @@ def test_committed_canary_set_is_balanced_and_complete():
     assert set(s["strata"]) == set(s["aids"])
     assert set(s["strata"].values()) == set(jr.CANARY_EXPECTED)
     assert 10 <= len(s["aids"]) <= 15
+
+
+# --- judge vs human ----------------------------------------------------------------
+
+
+def h(aid, value, task="relevant", who="alice", note=""):
+    return make_annotation(aid, task, value, kind="human", labeller_id=who, run_id=f"s-{who}", rationale=note)
+
+
+def paper(n):
+    return f"https://arxiv.org/abs/2402.{n:05d}"
+
+
+def test_compare_with_humans_known_confusion_and_kappa():
+    # 20 agree yes, 5 human yes / judge no, 10 human no / judge yes, 15 agree no:
+    # the classic 2x2, kappa 0.4.
+    anns, aids = [], []
+    cells = [(True, True)] * 20 + [(True, False)] * 5 + [(False, True)] * 10 + [(False, False)] * 15
+    for i, (hv, jv) in enumerate(cells):
+        a = paper(i)
+        aids.append(a)
+        anns += [h(a, hv), j(a, jv), j(a, jv)]
+    # Left out of the comparison: humans tied, judge split, no judge label.
+    tie, split, unjudged = paper(900), paper(901), paper(902)
+    anns += [h(tie, True, who="a"), h(tie, False, who="b"), j(tie, True), j(tie, True),
+             h(split, True), j(split, True), j(split, False), h(unjudged, False)]
+    hc = jr.compare_with_humans(index_annotations(anns), aids + [tie, split, unjudged], "relevant")
+    assert hc.n_human == 52
+    assert hc.confusion() == {(True, True): 20, (True, False): 5, (False, True): 10, (False, False): 15}
+    assert hc.kappa == pytest.approx(0.4)
+    assert len(hc.disagreements) == 15
+    assert (hc.human_contested, hc.judge_contested, hc.no_judge) == ([tie], [split], [unjudged])
+
+
+def test_compare_with_humans_tags_only_where_both_say_relevant():
+    t1, t2 = {"x": True, "y": False}, {"x": True, "y": True, "z": False}
+    anns = [h(A, True), h(A, t1, task="tags"), j(A, True), j(A, True), j(A, t2, task="tags"), j(A, t2, task="tags"),
+            h(B, True), h(B, {"x": True}, task="tags"), j(B, False), j(B, False)]
+    hc = jr.compare_with_humans(index_annotations(anns), [A, B], "tags")
+    assert hc.n_human == 2
+    assert sorted(hc.phrase_pairs) == [(False, True), (True, True)]  # shared phrases x, y of A
+    assert hc.tag_diffs == {A: ["y"]}
+
+
+def section(anns, aids, min_human=30):
+    import contextlib
+    import io
+    idx = index_annotations(anns)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        jr.print_human_section(jr.compare_with_humans(idx, aids, "relevant"), idx, idx, {}, min_human)
+    return out.getvalue()
+
+
+def test_section_turns_on_at_min_human():
+    anns, aids = [], []
+    for i in range(30):
+        a = paper(i)
+        aids.append(a)
+        anns += [h(a, i % 3 != 0, note=f"human note {i}"), j(a, True), j(a, True)]
+    off = section(anns[:-3], aids[:-1])
+    assert "29 paper(s) with human gold; this section turns on at 30" in off and "kappa" not in off
+    on = section(anns, aids)
+    assert "30 papers with human gold" in on and "kappa" in on and "human yes" in on
+    assert "human note 0" in on and "why True" in on  # both sides' rationales on a disagreement

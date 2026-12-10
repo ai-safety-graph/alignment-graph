@@ -448,3 +448,12 @@ def test_newest_not_relevant_never_pairs_with_older_tags():
     rel = resolve_set([A], anns, "relevant")
     tags = resolve_tag_set(rel, anns)
     assert rel.gold[A].value is False and tags.not_relevant == [A] and not tags.gold
+
+
+def test_tier_aids_and_mixed_gold():
+    hum = make_annotation(B, "relevant", False, kind="human", labeller_id="savva", run_id="s1")
+    rs = resolve_set([A, B], [llm(True), llm(True), hum, llm(True, aid=B)], "relevant")
+    assert rs.tier_aids() == {"human": [B], "llm": [A]} and rs.mixed
+    assert rs.judge_note().endswith("on LLM gold; the 1 paper(s) with human gold are scored separately")
+    assert not rs.restrict([A]).mixed and not rs.restrict([B]).mixed
+    assert resolve_set([A, B], [llm(True), llm(True), hum, llm(True, aid=B)], "relevant", "llm-only").mixed is False

@@ -593,6 +593,13 @@ def main(argv: list[str] | None = None) -> int:
     rel_gold = resolve_set(aids, load_annotations(), "relevant", args.gold_policy, rubric_sha=args.rubric_sha)
     gold = {aid: g.value for aid, g in rel_gold.gold.items()}
     print(f"{BLUE}compare:{RESET} set {set_name!r}, {rel_gold.header()}")
+    if rel_gold.mixed:
+        # A paired test over human and LLM gold at once would blend accuracy
+        # with agreement-with-the-judge; compare on one kind at a time.
+        n = {k: len(v) for k, v in rel_gold.tier_aids().items()}
+        print(f"{YELLOW}compare:{RESET} the gold mixes {n['human']} human and {n['llm']} LLM labels. "
+              "Compare on one kind at a time: --gold-policy human-only, or llm-only.")
+        return 1
     if rel_gold.judge_note():
         print(f"{BLUE}compare:{RESET} metrics below are {rel_gold.judge_note()}")
 
