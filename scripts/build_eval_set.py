@@ -19,9 +19,13 @@ metric.
   2604.16224. A paper's stratum lists every group it is in.
 
 Sets are written unlabelled; scripts/judge_labels.py labels them. `created`
-is --as-of, so a rebuild with the same inputs writes byte-identical files.
-An existing set file is never changed: a rebuild that differs is refused.
-Reads the database read-only.
+is --as-of, and the DB frames only take papers classified before --as-of,
+so a rebuild writes byte-identical files as long as no paper in a frame has
+been reclassified (or re-filtered by stage 2) since: --as-of freezes the
+frames against new papers, not against changed verdicts. The committed set
+file is therefore the record, not the rebuild. An existing set file is never
+changed: a rebuild that differs is refused, and --check exits 1 on a
+difference or a missing file. Reads the database in a read-only transaction.
 
 Usage:
     python scripts/build_eval_set.py --as-of 2026-12-10                  # all three sets
@@ -142,9 +146,12 @@ def build_random_relevant(conn, ab_path: Path, as_of: date) -> dict:
     records = load_ab(ab_path)
     aids = ab_sample_ids(records)
     titles = fetch_titles(conn, aids)
-    # Frozen at --as-of, like the other frames, so a rebuild stays identical.
+    # Counted at --as-of and within stage 2, like random-rejected-v1's frame, so
+    # the two frame sizes describe the same population. The draw itself was
+    # made on 2026-12-07 (see sampling_frame).
     frame_size = conn.execute(
-        "SELECT count(*) AS n FROM papers WHERE llm_relevant AND summary IS NOT NULL AND llm_classified_at < %s",
+        "SELECT count(*) AS n FROM papers WHERE ai_stage2_keep AND llm_relevant AND summary IS NOT NULL "
+        "AND llm_classified_at < %s",
         (as_of,)).fetchone()["n"]
     return make_set(
         "random-relevant-v1",
@@ -155,7 +162,8 @@ def build_random_relevant(conn, ab_path: Path, as_of: date) -> dict:
                         f"contradiction cases; drawn by `{AB_QUERY}`. That query no longer reproduces the draw, "
                         f"so the aids are read from the A/B results file "
                         f"(data/prompt_compare/{ab_path.name}, git-ignored, sha256 {file_sha256(ab_path)[:12]}), "
-                        f"group 'sample', in draw order. Frame size (classified before {as_of.isoformat()}): {frame_size}."),
+                        f"group 'sample', in draw order. Frame size now (ai_stage2_keep, classified before {as_of.isoformat()}; papers classified "
+                        f"after the 2026-12-07 draw are counted but could not be drawn): {frame_size}."),
         aids=aids,
         strata={aid: "ab-sample" for aid in aids},
         titles=titles,
@@ -259,7 +267,8 @@ def main() -> int:
 
     conn = connect(args.db)
     try:
-        conn.execute("SET default_transaction_read_only = on")
+        # The first statement of the transaction every query below runs in.
+        conn.execute("SET TRANSACTION READ ONLY")
         built = {}
         for name in names:
             if name == "random-relevant-v1":
@@ -287,11 +296,14 @@ def main() -> int:
             continue
         if args.check:
             print(f"{name}: {path} does not exist yet ({summary})")
+            status = 1
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         print(f"{name}: wrote {path} ({summary})")
-    if status:
+    if status and args.check:
+        print("--check: a set file is missing or differs from its rebuild.")
+    elif status:
         print("A set file differs from its rebuild; sets are never changed in place. Bump the version instead.")
     return status
 

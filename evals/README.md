@@ -48,7 +48,7 @@ Its version, `rubric_sha`, is the first 12 hex characters of a sha256 over the f
 | `random-rejected-v1` | 150 | Recall within the stage-2 frame: a seeded random sample of the papers the classifier rejected. Combine with `random-relevant-v1` only through the two frame sizes, never by pooling. |
 | `borderline-v1` | 42 | Regression set of known hard cases (A/B flips, reason/verdict contradictions, untagged relevant papers, 2604.16224). Not random, so its numbers say nothing about production rates. |
 
-`scripts/build_eval_set.py --as-of YYYY-MM-DD` builds the last three sets reproducibly: the DB frames are frozen at `--as-of`, random draws use `sha256(seed:aid)` order (`scripts/_sampling.py`), and `created` is the `--as-of` date, so a rebuild writes byte-identical files. `--check` rebuilds and compares without writing. A set file is never changed in place: to change a set, build a new version. These sets were committed unlabelled; `judge_labels.py` labels them.
+`scripts/build_eval_set.py --as-of YYYY-MM-DD` builds the last three sets reproducibly: the DB frames are frozen at `--as-of`, random draws use `sha256(seed:aid)` order (`scripts/_sampling.py`), and `created` is the `--as-of` date, so a rebuild writes byte-identical files as long as no paper in a frame has been reclassified since (`--as-of` freezes the frames against new papers, not changed verdicts; the committed file is the record). `--check` rebuilds and compares without writing, and exits 1 on a difference or a missing file. A set file is never changed in place: to change a set, build a new version. These sets were committed unlabelled; `judge_labels.py` labels them.
 
 ## Annotations: `labels/annotations.jsonl`
 
