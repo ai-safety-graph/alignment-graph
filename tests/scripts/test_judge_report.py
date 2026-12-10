@@ -182,6 +182,8 @@ def test_confidence_check_cells_errors_and_auroc():
                            C: {"relevant": True, "confidence": 0.8},    # no gold
                            paper(1): {"relevant": True, "confidence": 0.5},  # not judged: left out
                            paper(2): {"relevant": True, "confidence": None}}}
+    # A human label on A doesn't change the judge-gold error count.
+    anns.append(make_annotation(A, "relevant", False, kind="human", labeller_id="x", run_id="h"))
     cc = jr.confidence_check(rec, index_annotations(anns), 0.9)
     assert set(cc.rows) == {A, B, C}
     cells = cc.cells()

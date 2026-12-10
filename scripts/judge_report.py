@@ -314,7 +314,8 @@ def confidence_check(record: dict, index: dict, threshold: float) -> ConfidenceC
         conf, flagged = pred.get("confidence"), judge_flagged(index, aid)
         if conf is None or flagged is None:
             continue
-        gold = resolve_gold(index, aid, "relevant")
+        # Judge gold only: human gold is never pooled with it in one rate.
+        gold = resolve_gold(index, aid, "relevant", "llm-only", tier="llm")
         wrong = None if gold is None or gold.contested else pred["relevant"] != gold.value
         out.rows[aid] = (flagged, float(conf), wrong)
     return out
@@ -506,11 +507,12 @@ def main() -> int:
                             args.min_human)
 
     if args.vs_confidence:
-        print(f"\n{BLUE}6. Judge borderline vs classifier confidence{RESET} (run log; classifier errors vs gold)")
+        print(f"\n{BLUE}6. Judge borderline vs classifier confidence{RESET} (run log; this judge version's flags "
+              f"and gold, always on {', '.join(CONFIDENCE_SETS)}, whatever --set says)")
         run_log = REPO_ROOT / RUN_LOG_PATH
         records = ([json.loads(line) for line in run_log.read_text(encoding="utf-8").splitlines() if line.strip()]
                    if run_log.exists() else [])
-        full_index = index_annotations(annotations)
+        full_index = index_annotations(version)
         runs = latest_runs(records, CONFIDENCE_SETS)
         if not runs:
             print(f"  no eval_llm_classify runs of {', '.join(CONFIDENCE_SETS)} in {RUN_LOG_PATH}")
