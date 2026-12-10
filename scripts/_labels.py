@@ -250,12 +250,36 @@ def _resolve_pool(pool: list[dict], task: str, source: str, rule: str) -> Gold:
     return Gold(resolved, source, len(pool), tuple(contested), labellers=who)
 
 
+def judge_version(a: dict) -> tuple[str, str | None, str | None]:
+    """The version of the LLM judge behind an annotation: (model id,
+    prompt_sha, rubric_sha)."""
+    lab = a["labeller"]
+    return lab["id"], lab.get("prompt_sha"), lab.get("rubric_sha")
+
+
+def _latest_version(recorded: list[dict]) -> list[dict]:
+    """Only the annotations of the newest judge version among `recorded`
+    (the version with the latest annotation `ts`). A new rubric, prompt or
+    model supersedes the old judgments of the same paper, the way a human's
+    latest judgment replaces their earlier one; the old lines stay in the
+    store as history but no longer vote."""
+    if not recorded:
+        return recorded
+    newest: dict[tuple, object] = {}
+    for a in recorded:
+        v, t = judge_version(a), parse_ts(a["ts"])
+        if v not in newest or t > newest[v]:
+            newest[v] = t
+    latest = max(newest, key=lambda v: newest[v])
+    return [a for a in recorded if judge_version(a) == latest]
+
+
 def _llm_gold(llms: list[dict], task: str) -> Gold | None:
     # Recorded judges outrank the legacy labels (no model, prompt or rubric
     # on record); legacy labels count only when nothing better exists, so a
     # recorded judge disagreeing with a legacy label doesn't make the paper
-    # contested.
-    recorded = [a for a in llms if not is_legacy(a)]
+    # contested. Among recorded judges only the newest version votes.
+    recorded = _latest_version([a for a in llms if not is_legacy(a)])
     pool = recorded or llms
     if not pool:
         return None
