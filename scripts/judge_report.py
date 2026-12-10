@@ -205,8 +205,8 @@ def all_titles() -> dict[str, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--labeller-id", default=JUDGE_MODEL)
-    ap.add_argument("--prompt-sha", default=judge_prompt_sha(), help="Judge prompt version ('any' for all)")
-    ap.add_argument("--rubric-sha", default=rubric_sha(), help="Rubric version ('any' for all)")
+    ap.add_argument("--prompt-sha", default=judge_prompt_sha(), help="Judge prompt version ('any': every version; gold-based sections use the newest)")
+    ap.add_argument("--rubric-sha", default=rubric_sha(), help="Rubric version ('any': every version; gold-based sections use the newest)")
     ap.add_argument("--set", action="append", dest="sets", metavar="NAME",
                     help="Only papers in these eval sets (repeatable; default: every paper the judge labelled)")
     args = ap.parse_args()

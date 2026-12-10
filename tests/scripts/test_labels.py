@@ -411,3 +411,40 @@ def test_judge_note_is_none_for_all_human_gold():
     h = make_annotation(A, "relevant", True, kind="human", labeller_id="savva", run_id="s1")
     rs = resolve_set([A], [h, llm(False)], "relevant")
     assert rs.judges() == [] and rs.judge_note() is None
+
+
+def test_newest_judge_version_supersedes_older_ones():
+    old = [llm(True, rubric="r1", ts="2026-12-09T00:00:00Z"), llm(False, rubric="r1", ts="2026-12-09T00:00:01Z")]
+    assert resolve_gold(old, A, "relevant").contested
+    new = [llm(True, rubric="r2", run="r2", ts="2026-12-10T00:00:00Z"),
+           llm(True, rubric="r2", run="r2", ts="2026-12-10T00:00:01Z")]
+    g = resolve_gold(old + new, A, "relevant")
+    assert (g.value, g.source, g.n_annotations) == (True, "llm-consensus", 2)
+    assert g.labellers == (("claude-opus-5-5", "r2"),)
+    # An explicit rubric filter still picks the older version.
+    assert resolve_gold(old + new, A, "relevant", rubric_sha="r1").contested
+
+
+def test_newest_version_applies_to_tags_and_ignores_legacy():
+    anns = [llm({"x": True}, "tags", rubric="r1", ts="2026-12-09T00:00:00Z"),
+            llm({"x": False}, "tags", rubric="r2", ts="2026-12-10T00:00:00Z"),
+            llm({"x": True}, "tags", labeller_id="claude-unrecorded", rubric=None, legacy=True,
+                ts="2026-12-11T00:00:00Z")]
+    g = resolve_gold(anns, A, "tags", tier="llm")
+    assert g.value == {"x": False}
+
+
+def test_equal_timestamps_go_to_the_version_appended_later():
+    ts = "2026-12-10T00:00:00Z"
+    anns = [llm(True, rubric="r1", ts=ts), llm(False, rubric="r2", run="r2", ts=ts)]
+    assert resolve_gold(anns, A, "relevant").value is False
+    assert resolve_gold(list(reversed(anns)), A, "relevant").value is True
+
+
+def test_newest_not_relevant_never_pairs_with_older_tags():
+    anns = [llm(True, rubric="r1", ts="2026-12-09T00:00:00Z"),
+            llm({"x": True}, "tags", rubric="r1", ts="2026-12-09T00:00:00Z"),
+            llm(False, rubric="r2", run="r2", ts="2026-12-10T00:00:00Z")]
+    rel = resolve_set([A], anns, "relevant")
+    tags = resolve_tag_set(rel, anns)
+    assert rel.gold[A].value is False and tags.not_relevant == [A] and not tags.gold

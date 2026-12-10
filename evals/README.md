@@ -108,8 +108,9 @@ How a consensus is reached:
 - **Tags follow the relevance label.** In `eval_llm_classify.py` (`resolve_tag_set`):
   - A paper whose relevance gold is "not relevant" has no tags to score, whatever older tag labels say.
   - Otherwise its tags come only from the same kind of labeller as its relevance gold (human, recorded judge or legacy). A human's relevance call is never paired with an LLM's tags. If that labeller gave no tags, the paper's tags are unlabeled.
+- **Only the newest judge version counts.** A judge version is its (model, `prompt_sha`, `rubric_sha`). When a paper has recorded judge labels from several versions, only the newest version votes: the one with the latest `ts`, which a judge run sets to its start time (a batch's submit time), with a tie going to the version appended later. The older labels stay in the store as history. So editing the rubric and re-judging a paper settles it under the new rubric, even if the old samples were split. With two judge models, whichever ran last wins.
 - **Recorded LLM judges outrank legacy labels.** Legacy labels are used only when no recorded judge has labelled the paper, so a judge that disagrees with a legacy label doesn't make the paper contested.
-- **`rubric_sha` can restrict the LLM pool.** If a `rubric_sha` is given, only LLM annotations made under that rubric count, which excludes the legacy labels.
+- **`rubric_sha` can restrict the LLM pool.** If a `rubric_sha` is given, only LLM annotations made under that rubric count (and among them the newest model and prompt version), which excludes the legacy labels.
 
 The gold label's **source** is one of `human`, `llm-consensus` (two or more agreeing LLM annotations), `llm-single` or `legacy`. Each eval prints the count of each source, for example:
 
