@@ -14,10 +14,6 @@ or "judge-borderline" would say what the judge did. It is written as
 UTF-8 with a byte-order mark, so Excel shows accents correctly.
 
 Answers:
-A row with every cell blank (a spreadsheet's trailing empty row) is
-ignored. A file that isn't UTF-8 is rejected with a message: save it as
-"CSV UTF-8".
-
 - relevant: y / n (also yes, no, true, false, 1, 0). Blank = not reviewed;
   the row is skipped, and its other answer columns must be blank too.
 - borderline: y / n, blank = n.
@@ -25,6 +21,10 @@ ignored. A file that isn't UTF-8 is rejected with a message: save it as
   separated by `;` or `,`. `none` = no tag fits. Blank = tags not reviewed.
   Listing tags reviews every phrase: the listed ones true, the rest false.
 - notes: free text, stored as the annotation's rationale.
+
+A row with every cell blank (a spreadsheet's trailing empty row) is
+ignored. A file that isn't UTF-8 is rejected with a message: save it as
+"CSV UTF-8".
 
 Import validates every row before writing anything; any error rejects the
 whole file. It is idempotent: a row whose judgment equals the labeller's
@@ -61,7 +61,7 @@ def instructions_path(csv_path: Path) -> Path:
 
 
 def export_csv(path: Path, rows: list[dict], *, instructions: str) -> int:
-    """Write `rows` (dicts with aid, bucket, title, abstract, rubric_sha)
+    """Write `rows` (dicts with aid, title, abstract, rubric_sha)
     with blank answer columns, plus the instructions sidecar."""
     path = Path(path)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
