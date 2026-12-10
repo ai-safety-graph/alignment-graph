@@ -54,6 +54,14 @@ def test_model_name_is_a_safe_path_component(tmp_path):
     assert c.path("org/model:1", S).parent.parent == tmp_path
 
 
+def test_distinct_model_names_never_share_a_file(tmp_path):
+    c = LlmCache(tmp_path)
+    assert c.path("org/m", S) != c.path("org_m", S)
+    assert c.path(M, S) == tmp_path / M / f"{S}.jsonl"  # plain names are unchanged
+    with pytest.raises(ValueError):
+        c.path("..", S)
+
+
 def test_repeats_stop_at_first_gap(tmp_path):
     c = LlmCache(tmp_path)
     c.put(M, S, "a", 0, _pred(True))
@@ -67,6 +75,8 @@ def test_repeats_stop_at_first_gap(tmp_path):
     ({"script": "eval_filter"}, "script"),
     ({"prompt_sha": None}, "prompt_sha"),
     ({"predictions": {}}, "predictions"),
+    ({"cache": {"hits": 1, "api_calls": 1}, "repeats": 3}, "through the cache"),
+    ({"repeats": 1}, "through the cache"),
 ])
 def test_import_skips_ineligible_records(kw, reason):
     assert reason in import_skip_reason(_record(**kw))
@@ -132,7 +142,8 @@ def test_failed_paper_is_an_error_but_its_good_repeats_stay_cached(tmp_path):
     c = LlmCache(tmp_path)
     c.put(M, S, "a", 0, _pred())
     run = classify_with_cache(c, ["a", "b"], TEXTS, model=M, sha=S, repeats=2, classify=FakeClassify(fail={"a"}))
-    assert set(run.errors) == {"a"} and "a" not in run.predictions
+    assert set(run.errors) == {"a"}
+    assert run.predictions["a"][0] is not None and run.predictions["a"][1] is None
     assert len(run.predictions["b"]) == 2
     assert c.get(M, S, "a", 0) is not None
 

@@ -293,11 +293,18 @@ def main() -> int:
         run = classify_with_cache(
             cache, ids, text_by_id, model=args.model, sha=PROMPT_SHA, repeats=args.repeats, classify=classify,
             on_error=lambda pid, exc: print(f"{YELLOW}eval:{RESET} error classifying {pid}: {exc}"))
-        error_ids = list(run.errors)
+        # A paper is scored if its repeat 0 succeeded, whatever its later
+        # repeats did, so metrics match a single run; it is an error only
+        # without a repeat 0. Flip stats need every repeat.
+        error_ids = [pid for pid, preds in run.predictions.items() if preds[0] is None]
         total_usage = TokenUsage(run.usage["prompt"], run.usage["cached"], run.usage["completion"])
         cache_stats = {"hits": run.hits, "api_calls": run.api_calls}
-        repeat_preds = run.predictions
-        predictions = {pid: preds[0] for pid, preds in run.predictions.items()}
+        repeat_preds = {pid: preds for pid, preds in run.predictions.items() if None not in preds}
+        predictions = {pid: preds[0] for pid, preds in run.predictions.items() if preds[0] is not None}
+        partial = [pid for pid, preds in run.predictions.items() if preds[0] is not None and None in preds]
+        if partial:
+            print(f"{YELLOW}eval:{RESET} {len(partial)} paper(s) scored on repeat 0 but left out of the flip rate "
+                  "(a later repeat failed).")
 
     results: dict[str, PaperResult] = {}
     for pid, pred in predictions.items():
@@ -328,7 +335,7 @@ def main() -> int:
 
     flip = None
     signals = None
-    if args.repeats > 1:
+    if args.repeats > 1 and repeat_preds:
         flip = flip_stats({pid: [p["relevant"] for p in preds] for pid, preds in repeat_preds.items()})
         p01 = flip["pair01"]
         print(f"{BLUE}flip{RESET}       {flip['split']}/{flip['n']} papers split across {flip['repeats']} repeats "

@@ -19,10 +19,10 @@ Stdlib only, like _eval_common.py and _labels.py.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
 from _labels import REPO_ROOT, now_ts
 
@@ -34,14 +34,12 @@ EST_USD_PER_CALL = 0.00034
 
 PREDICTION_KEYS = ("relevant", "tags", "confidence", "reason")
 
-_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
-
-
 def _safe(part: str) -> str:
-    """A model name or sha as a single path component."""
-    if not part:
-        raise ValueError("cache key parts must be non-empty")
-    return _UNSAFE.sub("_", part)
+    """A model name or sha as a single path component. Percent-encoding is
+    one-to-one, so two distinct names never share a cache file."""
+    if not part or part in (".", ".."):
+        raise ValueError(f"bad cache key part {part!r}")
+    return quote(part, safe="")
 
 
 def _prediction(pred: dict) -> dict:
@@ -140,6 +138,10 @@ def import_skip_reason(record: dict) -> str | None:
     schema-2+ live eval_llm_classify runs with a known model and prompt."""
     if record.get("schema", 1) < 2:
         return "schema < 2 (no predictions)"
+    # A run made through the cache already put its predictions there;
+    # importing it again would duplicate them as a fake extra repeat.
+    if "cache" in record or "repeats" in record:
+        return "made through the cache"
     if record.get("script") != "eval_llm_classify":
         return f"script {record.get('script')!r}"
     # Records from before --stored existed have no mode; they were all live.
@@ -161,7 +163,8 @@ Classify = Callable[[str, str], tuple[dict, dict]]
 
 @dataclass
 class CachedRun:
-    predictions: dict[str, list[dict]] = field(default_factory=dict)  # aid -> [r0, r1, ...]
+    # aid -> [r0, r1, ...]; a repeat that failed is None
+    predictions: dict[str, list[dict | None]] = field(default_factory=dict)
     hits: int = 0
     api_calls: int = 0
     usage: dict = field(default_factory=lambda: {"prompt": 0, "cached": 0, "completion": 0})
@@ -177,11 +180,11 @@ def classify_with_cache(cache: LlmCache, ids, texts: dict[str, tuple[str, str]],
                         on_error: Callable[[str, Exception], None] | None = None) -> CachedRun:
     """Repeats 0..repeats-1 of every paper. A cache hit costs nothing; a
     miss calls `classify` and is cached at once, so an interrupted run
-    resumes where it stopped. A paper with any failed repeat goes to
-    `errors` and gets no predictions (its successful repeats stay cached)."""
+    resumes where it stopped. A failed repeat is None in the paper's list
+    and the paper's first error is kept in `errors`."""
     run = CachedRun()
     for aid in ids:
-        preds: list[dict] = []
+        preds: list[dict | None] = []
         for r in range(repeats):
             pred = cache.get(model, sha, aid, r)
             if pred is not None:
@@ -195,12 +198,12 @@ def classify_with_cache(cache: LlmCache, ids, texts: dict[str, tuple[str, str]],
                 run.errors.setdefault(aid, repr(exc))
                 if on_error:
                     on_error(aid, exc)
+                preds.append(None)
                 continue
             run.api_calls += 1
             for k in run.usage:
                 run.usage[k] += usage.get(k, 0)
             cache.put(model, sha, aid, r, pred, usage=usage)
             preds.append(_prediction(pred))
-        if aid not in run.errors:
-            run.predictions[aid] = preds
+        run.predictions[aid] = preds
     return run
