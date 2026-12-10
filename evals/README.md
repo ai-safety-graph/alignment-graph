@@ -103,6 +103,23 @@ How it works:
 - **Repeats.** `--repeats N` takes N samples per paper. Metrics use repeat 0, so they mean the same as a single run. The run also reports the **flip rate**, the share of papers whose N verdicts disagree, and the repeat 0 vs 1 rate. With N ≥ 2 it compares two signals of the classifier's errors: run disagreement and the model's own `confidence`. The run log then gains `repeat_predictions`, `metrics.flip` and `metrics.error_signals`.
 - **Stored verdicts.** `--stored` scores production's stored verdicts at no cost. It takes no `--repeats`.
 
+## Comparing runs and the noise floor
+
+`scripts/compare_runs.py --set <name> A B` compares two classifier runs paper by paper on **one** set. Sets are never pooled: a run-log record from another set, or from an older version of the set file, is refused. Each arm is one of these:
+- `run:<line|ts>`: a schema-2+ record from the run log. `--list` shows them.
+- `cache:<repeat>`: one cached repeat.
+- `policy:<single|agree2|majority3|review2>`: an ask-twice policy over the cached repeats.
+- `ab:<stored|old|new>`: the 2026-12-07 prompt A/B file.
+
+The report covers the papers both arms scored:
+- the verdict transitions and the flip rate;
+- an **exact McNemar test** on correctness against gold;
+- each arm's P/R/F1, with a **paired bootstrap 95% CI** for the change B − A.
+
+It also shows the **noise floor**, the same prompt compared with itself: `--noise C D`, or by default cached repeats 0 and 1. A change matters only if it stands out from that noise.
+
+**Don't use a stored verdict as the baseline on a set drawn by that verdict.** `random-relevant-v1` was sampled because production stored "relevant", so any fresh run flips papers only one way and looks more precise, even with no change at all. The script warns when this happens. Compare two fresh runs instead.
+
 ## Gold policy
 
 `scripts/_labels.py` (`resolve_gold`, `resolve_set`) turns a paper's annotations into one gold label, using the policy chosen with `--gold-policy`:

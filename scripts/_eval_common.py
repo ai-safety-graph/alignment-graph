@@ -101,6 +101,53 @@ def bootstrap_ci(per_item: list[Counts], n: int = 1000, seed: int = 0, alpha: fl
     return out
 
 
+def paired_bootstrap_ci(pairs: list[tuple[Counts, Counts]], n: int = 1000, seed: int = 0,
+                        alpha: float = 0.05) -> dict | None:
+    """Percentile-bootstrap CI for the *change* in precision/recall/F1
+    between two runs scored on the same papers, Δ = B − A. Each item is
+    one paper's (A counts, B counts); a resample draws papers, keeping
+    each paper's two outcomes together, so the CI reflects only how the
+    runs differ, not which papers happened to be drawn.
+
+    A resample in which a metric is undefined for either run is excluded
+    for that metric and counted in `n_undefined`, as in bootstrap_ci.
+    Returns None when n == 0 or there are no items.
+    """
+    if n <= 0 or not pairs:
+        return None
+    rng = random.Random(seed)
+    k = len(pairs)
+    samples: dict[str, list[float]] = {"p": [], "r": [], "f1": []}
+    for _ in range(n):
+        picks = [pairs[rng.randrange(k)] for _ in range(k)]
+        ra = _ratios(sum((a for a, _ in picks), Counts()))
+        rb = _ratios(sum((b for _, b in picks), Counts()))
+        for metric in samples:
+            if ra[metric] is not None and rb[metric] is not None:
+                samples[metric].append(rb[metric] - ra[metric])
+    out: dict = {"n": n, "seed": seed, "alpha": alpha, "n_undefined": {}}
+    for metric, vals in samples.items():
+        vals.sort()
+        out[metric] = [_percentile(vals, alpha / 2), _percentile(vals, 1 - alpha / 2)] if vals else None
+        out["n_undefined"][metric] = n - len(vals)
+    return out
+
+
+def mcnemar_exact(b: int, c: int) -> float:
+    """Two-sided exact McNemar test on the discordant pairs of a paired
+    comparison: b items changed one way, c the other. Under the null both
+    directions are equally likely, so min(b, c) ~ Binomial(b + c, 1/2);
+    the p-value doubles its lower tail, capped at 1. No discordant pairs
+    gives 1.0."""
+    if b < 0 or c < 0:
+        raise ValueError("discordant counts must be >= 0")
+    n = b + c
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2**n
+    return min(1.0, 2 * tail)
+
+
 def cohen_kappa(pairs: list[tuple[bool, bool]]) -> float | None:
     """Cohen's kappa between two raters' binary labels, given as
     (rater 1, rater 2) pairs. None when it is undefined: no pairs, or both
