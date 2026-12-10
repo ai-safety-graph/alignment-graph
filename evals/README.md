@@ -97,6 +97,8 @@ How it works:
 - the borderline rate;
 - judge vs human, once enough human labels exist (see the gold policy below).
 
+`--vs-confidence` adds a $0 check from the run log: on each Session C/D set's latest stored and live classifier run, does the judge's borderline flag line up with the classifier's `confidence < 0.9`? It prints the 2×2 table, kappa, the AUROC of low confidence for the flag, and the classifier's error rate per cell.
+
 ## Scoring the classifier: cache and repeats
 
 `scripts/eval_llm_classify.py --set <name>` scores the classifier against a set's gold labels. Each run appends a record to `data/eval_runs.jsonl` (git-ignored).

@@ -167,3 +167,39 @@ def test_section_turns_on_at_min_human():
     on = section(anns, aids)
     assert "30 papers with human gold" in on and "kappa" in on and "human yes" in on
     assert "human note 0" in on and "why True" in on  # both sides' rationales on a disagreement
+
+
+# --- judge borderline vs classifier confidence ------------------------------------------
+
+
+def test_confidence_check_cells_errors_and_auroc():
+    anns = [j(A, True, borderline=True), j(A, True),     # flagged; gold relevant
+            j(B, False), j(B, False),                    # clear; gold not relevant
+            j(C, True, borderline=True), j(C, False)]    # flagged; contested gold
+    rec = {"eval_set": {"name": "s"}, "mode": "stored", "ts": "t",
+           "predictions": {A: {"relevant": False, "confidence": 0.6},   # wrong, low
+                           B: {"relevant": False, "confidence": 0.95},  # right, high
+                           C: {"relevant": True, "confidence": 0.8},    # no gold
+                           paper(1): {"relevant": True, "confidence": 0.5},  # not judged: left out
+                           paper(2): {"relevant": True, "confidence": None}}}
+    # A human label on A doesn't change the judge-gold error count.
+    anns.append(make_annotation(A, "relevant", False, kind="human", labeller_id="x", run_id="h"))
+    cc = jr.confidence_check(rec, index_annotations(anns), 0.9)
+    assert set(cc.rows) == {A, B, C}
+    cells = cc.cells()
+    assert sorted(cells[(True, True)]) == sorted([A, C]) and cells[(False, False)] == [B]
+    assert cc.error_rate(cells[(True, True)]) == (1, 1)  # C has no gold
+    assert cc.auroc == pytest.approx(1.0) and cc.kappa == pytest.approx(1.0)
+
+
+def test_latest_runs_one_per_set_and_mode_full_runs_only():
+    def rec(name, mode, ts, **kw):
+        return {"script": "eval_llm_classify", "schema": 2, "eval_set": {"name": name}, "mode": mode, "ts": ts,
+                "limit": None, **kw}
+    records = [rec("borderline-v1", "live", "1"), rec("borderline-v1", "live", "2"),
+               rec("borderline-v1", "live", "3", limit=5), rec("random-relevant-v1", "stored", "1"),
+               rec("borderline-v1", "stored", "1"), {**rec("borderline-v1", "live", "4"), "schema": 1},
+               rec("llm-v1", "live", "9")]
+    got = [(r["eval_set"]["name"], r["mode"], r["ts"]) for r in jr.latest_runs(records, jr.CONFIDENCE_SETS)]
+    assert got == [("random-relevant-v1", "stored", "1"), ("borderline-v1", "stored", "1"),
+                   ("borderline-v1", "live", "2")]
