@@ -24,12 +24,20 @@ Quit any time with `q`, Ctrl-C or Ctrl-D: every paper you finished is
 already on disk, and quitting at a paper's last prompt (the note) saves
 that paper first. A paper's queue bucket says what the judge did, so it
 is shown only with the reveal (the order is fixed, so its position
-hints at it: answer from the paper). Commit evals/ afterwards. Reads titles and abstracts
-from the DB (read-only); no API calls.
+hints at it: answer from the paper). Commit evals/ afterwards. Reads
+titles and abstracts from the DB (read-only); no API calls.
+
+For experts who won't run the repo, --export-csv writes the same queue
+(blind: no judge output and no buckets) as a CSV plus an instructions file, and
+--import-csv validates a filled-in copy and appends it under --labeller
+(see scripts/_labels_csv.py for the format). Import needs no DB, rejects
+the whole file on any error, and is idempotent.
 
 Usage:
     python scripts/review_labels.py --labeller alice
     python scripts/review_labels.py --labeller alice --set borderline-v1 --limit 20
+    python scripts/review_labels.py --labeller bob --limit 50 --export-csv bob.csv
+    python scripts/review_labels.py --labeller bob --import-csv bob.csv
 """
 from __future__ import annotations
 
@@ -64,6 +72,14 @@ from _labels import (  # noqa: E402
     review_queue,
     rubric_sections,
     rubric_sha,
+)
+from _labels_csv import (  # noqa: E402
+    CsvImportError,
+    annotations_for,
+    csv_run_id,
+    export_csv,
+    instructions_path,
+    read_csv,
 )
 
 from aisafety_pipeline.taxonomy import TAXONOMY  # noqa: E402
@@ -292,6 +308,55 @@ def queue_for(set_names: list[str], annotations: list[dict], labeller: str, seed
     return review_queue(aids, annotations, labeller, split_aids=split, seed=seed)
 
 
+def instructions(rubric: Rubric, labeller: str) -> str:
+    tags = "\n".join(f"{i}. **{p}**: {' '.join(rubric.sections.get(p, '').split())}"
+                     for i, p in enumerate(TAXONOMY, 1))
+    return f"""# Labelling instructions for {labeller}
+
+Fill in the last four columns of the CSV, one row per paper, judging from the title and abstract only.
+Rubric version {rubric.sha}.
+
+- **relevant**: `y` or `n` under the rubric below. Leave the row's answers blank to skip a paper.
+- **borderline**: `y` if a careful reader following the rubric could reasonably decide the other way; else blank.
+- **tags** (only if relevant): tag numbers or exact tag phrases from the list below, separated by `;`.
+  `none` if no tag fits. Most relevant papers get one or two.
+- **notes**: optional, a sentence on why.
+
+Don't change the `aid` column. Send the file back as it is; it is checked on import.
+
+{rubric.full_relevance()}
+
+## Tags
+
+Tag only where the paper's main contribution fits the definition, not where a topic is only mentioned.
+
+{tags}
+"""
+
+
+def import_csv(path: Path, args, annotations: list[dict], set_names: list[str], print_fn) -> int:
+    data = path.read_bytes()
+    allowed = {aid for name in set_names for aid in load_set(name)["aids"]}
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        print_fn(f"{YELLOW}import:{RESET} {path} is not UTF-8 (save it as \"CSV UTF-8\"); nothing written.")
+        return 1
+    try:
+        rows = read_csv(text, allowed_aids=allowed, taxonomy=list(TAXONOMY))
+    except CsvImportError as exc:
+        print_fn(f"{YELLOW}import:{RESET} {path} rejected, nothing written:")
+        for e in exc.errors:
+            print_fn(f"  {e}")
+        return 1
+    records, skipped = annotations_for(rows, annotations, labeller_id=args.labeller,
+                                       run_id=csv_run_id(args.labeller, data), default_rubric_sha=rubric_sha())
+    append_annotations(records, args.store)
+    print_fn(f"{GREEN}import:{RESET} {len(rows)} answered row(s) from {path}: {len(records)} annotation(s) appended "
+             f"to {args.store} as {args.labeller!r}, {skipped} unchanged judgment(s) skipped. Commit evals/.")
+    return 0
+
+
 def fetch_texts_db(db: str | None, aids: list[str]) -> dict[str, tuple[str, str]]:
     """(title, abstract) per aid from `papers`, read-only."""
     from aisafety_pipeline.db import connect
@@ -315,12 +380,19 @@ def main(argv: list[str] | None = None, *, input_fn: Callable[[str], str] = inpu
     ap.add_argument("--seed", type=int, default=0, help="Order of the borderline and random buckets")
     ap.add_argument("--db", default=None, help="PostgreSQL DSN for titles and abstracts; defaults to $DATABASE_URL")
     ap.add_argument("--store", type=Path, default=ANNOTATIONS_PATH, help="Annotation store (default: %(default)s)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--export-csv", type=Path, metavar="PATH",
+                      help="Write the queue to a CSV (plus PATH.instructions.md) for an expert to fill in")
+    mode.add_argument("--import-csv", type=Path, metavar="PATH",
+                      help="Append a filled-in CSV's answers as --labeller's judgments (no DB needed)")
     args = ap.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.labeller):
         ap.error("--labeller must be a handle: letters, digits, '.', '_' or '-'")
 
     annotations = load_annotations(args.store)
     set_names = args.sets or default_set_names()
+    if args.import_csv:
+        return import_csv(args.import_csv, args, annotations, set_names, print_fn)
     queue = queue_for(set_names, annotations, args.labeller, args.seed)
     if not queue:
         print_fn(f"{GREEN}review:{RESET} nothing left to review for {args.labeller!r} in {', '.join(set_names)}.")
@@ -333,6 +405,16 @@ def main(argv: list[str] | None = None, *, input_fn: Callable[[str], str] = inpu
     if args.limit is not None:
         queue = queue[: args.limit]
 
+    if args.export_csv:
+        counts = {b: sum(1 for _, x in queue if x == b) for b in dict.fromkeys(b for _, b in queue)}
+        rubric = Rubric.load()
+        rows = [{"aid": aid, "title": texts[aid][0], "abstract": texts[aid][1], "rubric_sha": rubric.sha}
+                for aid, _ in queue]
+        export_csv(args.export_csv, rows, instructions=instructions(rubric, args.labeller))
+        print_fn(f"{GREEN}export:{RESET} {len(rows)} papers ({', '.join(f'{n} {b}' for b, n in counts.items())}) "
+                 f"-> {args.export_csv} and {instructions_path(args.export_csv)}. Blind: no judge output, "
+                 "no queue buckets.")
+        return 0
     print_fn(f"{BLUE}review:{RESET} {len(queue)} papers for {args.labeller!r}; writing to {args.store}")
     print_fn("Answer before you see the judge. Each paper is saved once you answer its last question; "
              "q, Ctrl-C or Ctrl-D quits.")
