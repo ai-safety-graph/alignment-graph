@@ -14,7 +14,7 @@ C = "https://arxiv.org/abs/2601.00003"
 
 def rec(name, split, *, repeats=3, mode="live", ts="2026-12-10T15:00:00Z"):
     return {"script": "eval_llm_classify", "schema": 2, "eval_set": {"name": name}, "mode": mode,
-            "repeats": repeats, "ts": ts, "metrics": {"flip": {"split_aids": split}}}
+            "repeats": repeats, "ts": ts, "limit": None, "metrics": {"flip": {"split_aids": split}}}
 
 
 @pytest.fixture
@@ -25,7 +25,8 @@ def sets(monkeypatch):
 
 def test_union_with_joined_strata(sets):
     records = [rec("random-relevant-v1", [B, A]), rec("borderline-v1", [C, B]),
-               rec("borderline-v1", [A], repeats=1), rec("borderline-v1", [A], ts="2026-12-09T00:00:00Z")]
+               rec("borderline-v1", [A], repeats=1), rec("borderline-v1", [A], ts="2026-12-09T00:00:00Z"),
+               {**rec("borderline-v1", [A]), "limit": 5}]
     s = m.build(records)
     assert s["aids"] == [A, B, C]
     assert s["strata"] == {A: "random-relevant-v1", B: "random-relevant-v1+borderline-v1", C: "borderline-v1"}

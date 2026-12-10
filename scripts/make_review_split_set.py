@@ -46,7 +46,7 @@ def split_records(records: list[dict]) -> dict[str, dict]:
     for r in records:
         name = (r.get("eval_set") or {}).get("name")
         if (r.get("script") == "eval_llm_classify" and r.get("schema", 0) >= 2 and name in SOURCE_SETS
-                and r.get("mode") == "live" and r.get("repeats") == REPEATS
+                and r.get("mode") == "live" and r.get("repeats") == REPEATS and r.get("limit") is None
                 and str(r.get("ts", "")).startswith(RUN_DATE)):
             if name in out:
                 raise SystemExit(f"more than one {REPEATS}-repeat run of {name} on {RUN_DATE}; pick one by hand")
@@ -92,6 +92,10 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="Compare with the committed file; write nothing")
     args = ap.parse_args()
 
+    if not args.run_log.exists():
+        print(f"{args.run_log} not found: it is git-ignored local data, so this script only runs where Session D's "
+              "runs were made. The committed set is the record.")
+        return 1
     records = [json.loads(line) for line in args.run_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     text = render(build(records))
     path = set_path(NAME)
