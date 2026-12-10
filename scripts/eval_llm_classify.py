@@ -16,6 +16,14 @@ Usage:
     python scripts/eval_llm_classify.py --no-log        # don't append to data/eval_runs.jsonl
     python scripts/eval_llm_classify.py --set llm-v1 --gold-policy human-only
     python scripts/eval_llm_classify.py --set random-relevant-v1 --stored   # production's verdicts, no API call
+    python scripts/eval_llm_classify.py --set borderline-v1 --repeats 3      # 3 samples per paper, flip rate
+
+Live predictions go through the cache in data/llm_cache/ (_llm_cache.py),
+keyed by (model, prompt_sha, aid, repeat): a paper scored before costs
+nothing, and only cache misses call the API. --repeats N scores repeat 0
+(so metrics mean the same as a single run) and reports the flip rate: the
+share of papers whose N verdicts disagree. With N >= 2 it also compares
+run agreement with the model's own confidence as a signal of errors.
 
 --stored scores the verdicts production stored in `papers` (llm_relevant,
 llm_tags) instead of classifying live: free, and the way to measure
@@ -59,9 +67,11 @@ from _eval_common import (  # noqa: E402
     Counts,
     add_gold_args,
     append_run_log,
+    auroc,
     bootstrap_ci,
     build_run_record,
     ci_note_lines,
+    flip_stats,
     fmt_metric,
     load_set_or_exit,
     metrics_dict,
@@ -71,6 +81,7 @@ from _eval_common import (  # noqa: E402
     truncate,
 )
 from _labels import gold_fields, load_annotations, resolve_set, resolve_tag_set  # noqa: E402
+from _llm_cache import EST_USD_PER_CALL, LlmCache, classify_with_cache, count_misses  # noqa: E402
 
 from aisafety_pipeline import config  # noqa: E402
 from aisafety_pipeline.db import connect  # noqa: E402
@@ -93,6 +104,49 @@ def common_value(values) -> str | None:
     """The single value shared by all of `values`, else None."""
     distinct = set(values)
     return distinct.pop() if len(distinct) == 1 else None
+
+
+def positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {n}")
+    return n
+
+
+CONFIDENCE_BUCKETS = ((None, 0.8, "<0.8"), (0.8, 0.9, "0.8-0.9"), (0.9, None, ">=0.9"))
+
+
+def error_signals(rows: list[tuple[bool, bool, float | None]]) -> dict:
+    """Which signal flags the classifier's errors: run disagreement or its
+    own confidence? `rows` holds (correct, split, confidence) per paper,
+    where `correct` is repeat 0 against gold and `split` says the repeats
+    disagreed. Returns the error rate among split vs unanimous papers, per
+    confidence bucket, and the AUROC of confidence for telling correct
+    from wrong (0.5 = no information)."""
+    def rate(sub):
+        return {"n": len(sub), "errors": sum(not c for c in sub), "rate": (sum(not c for c in sub) / len(sub)) if sub else None}
+
+    out = {"split": rate([c for c, s, _ in rows if s]), "unanimous": rate([c for c, s, _ in rows if not s]),
+           "confidence": {}}
+    for lo, hi, name in CONFIDENCE_BUCKETS:
+        out["confidence"][name] = rate([c for c, _, conf in rows if conf is not None
+                                        and (lo is None or conf >= lo) and (hi is None or conf < hi)])
+    scored = [(conf, c) for c, _, conf in rows if conf is not None]
+    out["confidence_auroc"] = auroc([x for x, _ in scored], [y for _, y in scored]) if scored else None
+    return out
+
+
+def print_error_signals(sig: dict) -> None:
+    def fmt(r):
+        return "n/a" if r["rate"] is None else f"{r['errors']}/{r['n']} = {r['rate']:.1%}"
+
+    print(f"\n{BLUE}error signals{RESET} (repeat 0 vs gold)")
+    print(f"  runs split:      {fmt(sig['split'])}")
+    print(f"  runs unanimous:  {fmt(sig['unanimous'])}")
+    for name, r in sig["confidence"].items():
+        print(f"  confidence {name:<8} {fmt(r)}")
+    a = sig["confidence_auroc"]
+    print(f"  confidence AUROC (correct vs wrong): {'n/a' if a is None else f'{a:.3f}'}")
 
 
 @dataclass
@@ -157,10 +211,15 @@ def main() -> int:
     add_gold_args(ap, "llm-v1")
     ap.add_argument("--stored", action="store_true",
                     help="Score the verdicts stored in `papers` (production) instead of classifying live; no API call")
+    ap.add_argument("--repeats", type=positive_int, default=1, metavar="N",
+                    help="Samples per paper (cached; only misses call the API). Metrics use repeat 0; "
+                         "N >= 2 adds the flip rate")
     ap.add_argument("--no-log", action="store_true", help=f"Don't append this run to {RUN_LOG_PATH}")
     args = ap.parse_args()
     if args.stored and args.model is not None:
         ap.error("--model has no effect with --stored: stored verdicts keep the model that made them")
+    if args.stored and args.repeats > 1:
+        ap.error("--repeats needs live runs: production stored one verdict per paper")
     args.model = args.model or config.LLM_MODEL
 
     eval_set, eval_path = load_set_or_exit(args.set)
@@ -211,38 +270,46 @@ def main() -> int:
         print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers' STORED production verdicts "
               f"(prompt_sha: {', '.join(sorted(str(s) for s in shas))}); no API call\n")
     else:
-        print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r} prompt_sha={PROMPT_SHA}\n")
+        print(f"{BLUE}eval:{RESET} scoring {len(ids)} papers against model={args.model!r} prompt_sha={PROMPT_SHA}"
+              f"{f', {args.repeats} repeats each' if args.repeats > 1 else ''}")
 
-    results: dict[str, PaperResult] = {}
-    predictions: dict[str, dict] = {}
     total_usage = TokenUsage()
     error_ids: list[str] = []
+    cache_stats = None
+    repeat_preds: dict[str, list[dict]] = {}
+    if args.stored:
+        predictions = {pid: stored_by_id[pid] for pid in ids}
+    else:
+        cache = LlmCache()
+        misses = count_misses(cache, ids, model=args.model, sha=PROMPT_SHA, repeats=args.repeats)
+        print(f"{BLUE}eval:{RESET} cache: {len(ids) * args.repeats - misses} hits, {misses} API calls "
+              f"(est ~${misses * EST_USD_PER_CALL:.2f})\n")
 
-    for pid in ids:
-        title, summary = text_by_id[pid]
-        gold_relevant = rel_gold.gold[pid].value
+        def classify(title: str, abstract: str) -> tuple[dict, dict]:
+            c, u = classify_paper(title, abstract or "", model=args.model)
+            return ({"relevant": c.relevant, "tags": c.tags, "confidence": c.confidence, "reason": c.reason},
+                    {"prompt": u.prompt_tokens, "cached": u.cached_tokens, "completion": u.completion_tokens})
+
+        run = classify_with_cache(
+            cache, ids, text_by_id, model=args.model, sha=PROMPT_SHA, repeats=args.repeats, classify=classify,
+            on_error=lambda pid, exc: print(f"{YELLOW}eval:{RESET} error classifying {pid}: {exc}"))
+        # A paper is scored if its repeat 0 succeeded, whatever its later
+        # repeats did, so metrics match a single run; it is an error only
+        # without a repeat 0. Flip stats need every repeat.
+        error_ids = [pid for pid, preds in run.predictions.items() if preds[0] is None]
+        total_usage = TokenUsage(run.usage["prompt"], run.usage["cached"], run.usage["completion"])
+        cache_stats = {"hits": run.hits, "api_calls": run.api_calls}
+        repeat_preds = {pid: preds for pid, preds in run.predictions.items() if None not in preds}
+        predictions = {pid: preds[0] for pid, preds in run.predictions.items() if preds[0] is not None}
+        partial = [pid for pid, preds in run.predictions.items() if preds[0] is not None and None in preds]
+        if partial:
+            print(f"{YELLOW}eval:{RESET} {len(partial)} paper(s) scored on repeat 0 but left out of the flip rate "
+                  "(a later repeat failed).")
+
+    results: dict[str, PaperResult] = {}
+    for pid, pred in predictions.items():
         gold_tags: dict[str, bool] = tag_gold.gold[pid].value if pid in tag_gold.gold else {}
-
-        if args.stored:
-            pred = stored_by_id[pid]
-            results[pid] = score_paper(gold_relevant, gold_tags, pred["relevant"], set(pred["tags"]))
-            predictions[pid] = pred
-            continue
-
-        try:
-            classification, usage = classify_paper(title, summary or "", model=args.model)
-        except Exception as exc:
-            error_ids.append(pid)
-            print(f"{YELLOW}eval:{RESET} error classifying {pid}: {exc}")
-            continue
-
-        total_usage.prompt_tokens += usage.prompt_tokens
-        total_usage.cached_tokens += usage.cached_tokens
-        total_usage.completion_tokens += usage.completion_tokens
-
-        results[pid] = score_paper(gold_relevant, gold_tags, classification.relevant, set(classification.tags))
-        predictions[pid] = {"relevant": classification.relevant, "tags": classification.tags,
-                            "confidence": classification.confidence, "reason": classification.reason}
+        results[pid] = score_paper(rel_gold.gold[pid].value, gold_tags, pred["relevant"], set(pred["tags"]))
 
     rel = sum((r.relevance for r in results.values()), Counts())
     tag = sum((r.tags for r in results.values()), Counts())
@@ -266,14 +333,27 @@ def main() -> int:
     if error_ids:
         print(f"{YELLOW}eval:{RESET} {len(error_ids)} paper(s) failed to classify (parse/retry errors).")
 
+    flip = None
+    signals = None
+    if args.repeats > 1 and repeat_preds:
+        flip = flip_stats({pid: [p["relevant"] for p in preds] for pid, preds in repeat_preds.items()})
+        p01 = flip["pair01"]
+        print(f"{BLUE}flip{RESET}       {flip['split']}/{flip['n']} papers split across {flip['repeats']} repeats "
+              f"(flip rate {flip['flip_rate']:.1%}); repeat 0 vs 1: {p01['flips']} = {p01['rate']:.1%}")
+        signals = error_signals([(not (results[pid].relevance.fp or results[pid].relevance.fn),
+                                  pid in flip["split_aids"], predictions[pid].get("confidence"))
+                                 for pid in results])
+        print_error_signals(signals)
+
     print_listings(results, {pid: text_by_id[pid][0] for pid in results})
 
-    cost = 0.0 if args.stored else estimate_cost(args.model, total_usage)
+    cost = 0.0 if args.stored or not total_usage.prompt_tokens else estimate_cost(args.model, total_usage)
     cost_str = "n/a" if cost is None else (f"${cost:.2f}" if cost >= 0.01 else f"${cost:.4f}")
     print(
         f"\n{GREEN}eval:{RESET} tokens(prompt={total_usage.prompt_tokens} "
         f"cached={total_usage.cached_tokens} completion={total_usage.completion_tokens}) "
         f"est_cost={cost_str}"
+        + (f" ({cache_stats['api_calls']} API calls, {cache_stats['hits']} cache hits)" if cache_stats else "")
     )
 
     if not args.no_log:
@@ -287,7 +367,8 @@ def main() -> int:
             gold=gold_fields([rel_gold.restrict(results), tag_gold.restrict(results)], args.rubric_sha),
             prompt_sha=(common_value(p["prompt_sha"] for p in predictions.values()) if args.stored else PROMPT_SHA),
             predictions=predictions,
-            metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag)},
+            metrics={"relevance": metrics_dict(rel), "tags": metrics_dict(tag),
+                     **({"flip": flip, "error_signals": signals} if flip else {})},
             ci={"relevance": rel_ci, "tags": tag_ci},
             misclassified={
                 "relevance": {
@@ -301,6 +382,9 @@ def main() -> int:
                 "mode": "stored" if args.stored else "live",
                 "model": (common_value(p["model"] for p in predictions.values()) if args.stored else args.model),
                 "limit": args.limit,
+                "repeats": args.repeats,
+                "cache": cache_stats,
+                **({"repeat_predictions": repeat_preds} if args.repeats > 1 else {}),
                 "no_stored_verdict": unclassified,
                 "errors": {"count": len(error_ids), "aids": error_ids},
                 "missing_from_papers": missing,
