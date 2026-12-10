@@ -214,3 +214,12 @@ def test_prompt_sha_covers_the_user_message_template(monkeypatch):
     sha = jl.judge_prompt_sha()
     monkeypatch.setattr(jl, "build_user_message", lambda t, a: f"Paper: {t}\n{a}")
     assert jl.judge_prompt_sha() != sha
+
+
+def test_write_run_stamps_annotations_with_the_run_start(tmp_path):
+    ann, runs = tmp_path / "a.jsonl", tmp_path / "runs.jsonl"
+    j = jl.Judgment("r", [], False, False)
+    meta = {"model": "m", "prompt_sha": "p", "rubric_sha": "r", "started": "2026-12-01T00:00:00Z"}
+    jl.write_run(run_id="run1", ok={A: [j, j]}, meta=meta, usage=jl.Usage(), batch=True, errors=[],
+                 incomplete=[], annotations_path=ann, runs_path=runs)
+    assert {a["ts"] for a in load_annotations(ann)} == {"2026-12-01T00:00:00Z"}

@@ -432,3 +432,19 @@ def test_newest_version_applies_to_tags_and_ignores_legacy():
                 ts="2026-12-11T00:00:00Z")]
     g = resolve_gold(anns, A, "tags", tier="llm")
     assert g.value == {"x": False}
+
+
+def test_equal_timestamps_go_to_the_version_appended_later():
+    ts = "2026-12-10T00:00:00Z"
+    anns = [llm(True, rubric="r1", ts=ts), llm(False, rubric="r2", run="r2", ts=ts)]
+    assert resolve_gold(anns, A, "relevant").value is False
+    assert resolve_gold(list(reversed(anns)), A, "relevant").value is True
+
+
+def test_newest_not_relevant_never_pairs_with_older_tags():
+    anns = [llm(True, rubric="r1", ts="2026-12-09T00:00:00Z"),
+            llm({"x": True}, "tags", rubric="r1", ts="2026-12-09T00:00:00Z"),
+            llm(False, rubric="r2", run="r2", ts="2026-12-10T00:00:00Z")]
+    rel = resolve_set([A], anns, "relevant")
+    tags = resolve_tag_set(rel, anns)
+    assert rel.gold[A].value is False and tags.not_relevant == [A] and not tags.gold

@@ -319,14 +319,20 @@ def write_run(*, run_id: str, ok: dict[str, list[Judgment]], meta: dict, usage: 
 
     Refuses if the store already holds annotations of this run_id, so a
     batch collected twice (two terminals, or a crash between the two
-    appends below) can never write its labels twice."""
+    appends below) can never write its labels twice.
+
+    Every annotation of the run is stamped with the run's start time
+    (`meta["started"]`, the submit time for a batch), not the write time:
+    gold resolution ranks judge versions by `ts`, so a batch collected late
+    must not outrank a newer run."""
     if any(a["labeller"]["run_id"] == run_id for a in load_annotations(annotations_path)):
         raise SystemExit(f"judge: run {run_id} is already in {annotations_path.name}; not writing it again.")
     records = []
     for aid, judgments in ok.items():
         for j in judgments:
             records.extend(to_annotations(aid, j, run_id=run_id, model=meta["model"],
-                                          prompt_sha=meta["prompt_sha"], rubric_sha_=meta["rubric_sha"]))
+                                          prompt_sha=meta["prompt_sha"], rubric_sha_=meta["rubric_sha"],
+                                          ts=meta.get("started")))
     append_annotations(records, annotations_path)
     record = {
         "run_id": run_id,
@@ -567,7 +573,7 @@ def main() -> int:
         return 0
 
     run_id = new_run_id()
-    meta = {"model": model, "effort": effort, "prompt_sha": prompt_sha, "rubric_sha": rsha,
+    meta = {"model": model, "effort": effort, "prompt_sha": prompt_sha, "rubric_sha": rsha, "started": now_ts(),
             "sets": args.sets, "samples": args.samples, "limit": args.limit, "n_papers": len(todo)}
     client = _client()
     if args.batch:

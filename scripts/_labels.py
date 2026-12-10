@@ -258,18 +258,21 @@ def judge_version(a: dict) -> tuple[str, str | None, str | None]:
 
 
 def _latest_version(recorded: list[dict]) -> list[dict]:
-    """Only the annotations of the newest judge version among `recorded`
-    (the version with the latest annotation `ts`). A new rubric, prompt or
-    model supersedes the old judgments of the same paper, the way a human's
-    latest judgment replaces their earlier one; the old lines stay in the
-    store as history but no longer vote."""
+    """Only the annotations of the newest judge version among `recorded`:
+    the version with the latest annotation `ts` (a judge run stamps its
+    annotations with the run's start time), with a tie going to the version
+    appended later in the store. A new rubric, prompt or model supersedes
+    the old judgments of the same paper, the way a human's latest judgment
+    replaces their earlier one; the old lines stay in the store as history
+    but no longer vote. With a second judge model, whichever ran last wins;
+    pass rubric_sha to pin an older rubric."""
     if not recorded:
         return recorded
-    newest: dict[tuple, object] = {}
-    for a in recorded:
-        v, t = judge_version(a), parse_ts(a["ts"])
-        if v not in newest or t > newest[v]:
-            newest[v] = t
+    newest: dict[tuple, tuple] = {}
+    for i, a in enumerate(recorded):
+        v, key = judge_version(a), (parse_ts(a["ts"]), i)
+        if v not in newest or key > newest[v]:
+            newest[v] = key
     latest = max(newest, key=lambda v: newest[v])
     return [a for a in recorded if judge_version(a) == latest]
 
