@@ -66,6 +66,17 @@ def test_times_out_when_no_connection_frees_up():
     pool.putconn(pool.getconn())  # slot is usable again after release
 
 
+def test_per_call_timeout_overrides_default():
+    # /health passes a short timeout so a saturated pool can't stall the probe.
+    pool = _BoundedPool(_FakeInner(maxconn=1), maxconn=1, timeout=30)
+    held = pool.getconn()
+    start = time.monotonic()
+    with pytest.raises(PoolTimeout):
+        pool.getconn(timeout=0.05)
+    assert time.monotonic() - start < 1
+    pool.putconn(held)
+
+
 def test_failed_connect_does_not_leak_a_slot():
     inner = _FakeInner(maxconn=1)
     pool = _BoundedPool(inner, maxconn=1, timeout=0.1)
